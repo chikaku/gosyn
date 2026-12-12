@@ -2,7 +2,7 @@ use crate::ast;
 use crate::ast::{ChanMode, ChannelType};
 use crate::scanner::Scanner;
 use crate::token::{Keyword, LitKind, Operator, Token, TokenKind};
-use crate::Error;
+use crate::{Error, LexicalToken};
 
 use std::path::Path;
 use std::rc::Rc;
@@ -12,6 +12,7 @@ use anyhow::Result;
 #[derive(Default)]
 pub struct Parser {
     scan: Scanner,
+    lexical_tokens: Option<Vec<LexicalToken>>,
 
     expr_level: i32,
     comments: Vec<Rc<ast::Comment>>, // all comments
@@ -158,7 +159,19 @@ impl Parser {
 
     fn scan_next(&mut self) -> Result<Option<(usize, Token)>> {
         self.prev_pos = self.scan.preback();
-        self.scan.next_token()
+        let next = self.scan.next_token()?;
+        if let (Some(tokens), Some((start, token))) = (&mut self.lexical_tokens, &next) {
+            let end = self.scan.position();
+            // Skip inserted semicolons and tokens reread after a rollback.
+            if *start < end && *start >= tokens.last().map_or(0, |last| last.end) {
+                tokens.push(LexicalToken {
+                    start: *start,
+                    end,
+                    token: token.clone(),
+                });
+            }
+        }
+        Ok(next)
     }
 
     fn next(&mut self) -> Result<Option<&(usize, Token)>> {
@@ -284,6 +297,12 @@ impl Parser {
 }
 
 impl Parser {
+    pub(crate) fn parse_file_with_tokens(mut self) -> Result<(ast::File, Vec<LexicalToken>)> {
+        self.lexical_tokens = Some(Vec::new());
+        let file = self.parse_file()?;
+        Ok((file, self.lexical_tokens.unwrap()))
+    }
+
     /// parse source into golang file
     /// including imports and `type`, `var`, `const` declarations
     pub fn parse_file(&mut self) -> Result<ast::File> {

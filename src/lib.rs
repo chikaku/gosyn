@@ -36,6 +36,16 @@ pub fn parse_source<S: AsRef<str>>(source: S) -> anyhow::Result<ast::File> {
     parser::Parser::from(source).parse_file()
 }
 
+/// Parse Go source and collect its lexical tokens using the parser's scanner.
+///
+/// On success, the tokens have the same order, values, and source ranges as
+/// those returned by [`tokenize_source`].
+pub fn parse_source_with_tokens<S: AsRef<str>>(
+    source: S,
+) -> anyhow::Result<(ast::File, Vec<LexicalToken>)> {
+    Parser::from(source).parse_file_with_tokens()
+}
+
 /// parse source code from given path to  `ast::File`
 pub fn parse_file<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<ast::File> {
     parser::Parser::from_file(path)?.parse_file()
