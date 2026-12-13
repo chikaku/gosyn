@@ -1,3 +1,6 @@
+use std::fmt::Write;
+
+use gosyn::token::Token;
 use gosyn::{parse_source_with_tokens, tokenize_source, LexicalToken};
 
 fn token_text(source: &str, token: &LexicalToken) -> String {
@@ -98,6 +101,21 @@ fn parse_file_strips_utf8_bom() {
     assert_eq!(file.pkg_name.name, "p");
 }
 
+fn render_tokens(tokens: &[LexicalToken]) -> String {
+    let mut rendered = String::new();
+    for LexicalToken { start, end, token } in tokens {
+        write!(rendered, "{start} {end} ").unwrap();
+        match token {
+            Token::Keyword(word) => writeln!(rendered, "Keyword {:?}", <&str>::from(*word)),
+            Token::Operator(op) => writeln!(rendered, "Operator {:?}", <&str>::from(*op)),
+            Token::Literal(kind, text) => writeln!(rendered, "Literal({kind:?}) {text:?}"),
+            Token::Comment(text) => writeln!(rendered, "Comment {text:?}"),
+        }
+        .unwrap();
+    }
+    rendered
+}
+
 #[test]
 fn tokenize_testdata_snapshot() {
     let cases = [
@@ -117,13 +135,6 @@ fn tokenize_testdata_snapshot() {
 
     for (source, golden) in cases {
         let tokens = tokenize_source(source).unwrap();
-        let mut rendered = String::new();
-        for token in &tokens {
-            rendered.push_str(&format!(
-                "{} {} {:?}\n",
-                token.start, token.end, token.token
-            ));
-        }
-        assert_eq!(rendered, golden);
+        assert_eq!(render_tokens(&tokens), golden);
     }
 }

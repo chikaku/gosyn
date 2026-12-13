@@ -1,0 +1,2 @@
+tests/testdata/*.go text eol=lf
+tests/testdata/*.tokens.golden text eol=lf

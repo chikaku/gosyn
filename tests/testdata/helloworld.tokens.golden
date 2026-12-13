@@ -1,20 +1,20 @@
-0 7 'package'
-8 16 'testdata'
-18 24 'import'
-25 30 '"fmt"'
-32 36 'func'
-37 42 'Hello'
-42 43 '('
-43 44 ')'
-45 46 '{'
-48 53 'const'
-54 61 'message'
-62 63 '='
-64 78 '"Hello gosyn!"'
-80 83 'fmt'
-83 84 '.'
-84 91 'Println'
-91 92 '('
-92 99 'message'
-99 100 ')'
-101 102 '}'
+0 7 Keyword "package"
+8 16 Literal(Ident) "testdata"
+18 24 Keyword "import"
+25 30 Literal(String) "\"fmt\""
+32 36 Keyword "func"
+37 42 Literal(Ident) "Hello"
+42 43 Operator "("
+43 44 Operator ")"
+45 46 Operator "{"
+48 53 Keyword "const"
+54 61 Literal(Ident) "message"
+62 63 Operator "="
+64 78 Literal(String) "\"Hello gosyn!\""
+80 83 Literal(Ident) "fmt"
+83 84 Operator "."
+84 91 Literal(Ident) "Println"
+91 92 Operator "("
+92 99 Literal(Ident) "message"
+99 100 Operator ")"
+101 102 Operator "}"

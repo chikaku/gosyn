@@ -1,55 +1,55 @@
-0 14 /* comment */
-15 31 /* comment */
-32 39 'package'
-40 48 'testdata'
-50 78 /* comment */
-79 83 'type'
-84 90 'Person'
-91 97 'struct'
-98 99 '{'
-101 118 /* comment */
-120 123 'Age'
-124 127 'int'
-129 146 /* comment */
-148 165 /* comment */
-167 171 'Name'
-172 178 'string'
-180 203 /* comment */
-206 213 'Account'
-214 217 'int'
-218 236 /* comment */
-238 261 /* comment */
-264 283 /* comment */
-285 304 /* comment */
-306 313 'Balance'
-314 317 'int'
-318 337 /* comment */
-340 354 /* comment */
-356 359 'Bio'
-360 366 'string'
-367 379 '`json:"bio"`'
-380 398 /* comment */
-400 423 /* comment */
-426 453 /* comment */
-456 459 'End'
-460 466 'string'
-467 468 '}'
-470 484 /* comment */
-486 518 /* comment */
-519 528 /* comment */
-529 538 /* comment */
-539 542 'var'
-543 544 '('
-546 562 /* comment */
-564 568 'ints'
-569 570 '='
-571 572 '1'
-573 574 ')'
-576 593 /* comment */
-594 626 /* comment */
-627 631 'func'
-632 636 'docs'
-636 637 '('
-637 638 ')'
-639 640 '{'
-640 641 '}'
+0 14 Comment "// comments..."
+15 31 Comment "// docs for file"
+32 39 Keyword "package"
+40 48 Literal(Ident) "testdata"
+50 78 Comment "// docs for type declaration"
+79 83 Keyword "type"
+84 90 Literal(Ident) "Person"
+91 97 Keyword "struct"
+98 99 Operator "{"
+101 118 Comment "// docs for field"
+120 123 Literal(Ident) "Age"
+124 127 Literal(Ident) "int"
+129 146 Comment "// docs for field"
+148 165 Comment "// Name is a name"
+167 171 Literal(Ident) "Name"
+172 178 Literal(Ident) "string"
+180 203 Comment "// comments for nothing"
+206 213 Literal(Ident) "Account"
+214 217 Literal(Ident) "int"
+218 236 Comment "// inline comments"
+238 261 Comment "// comments for nothing"
+264 283 Comment "// balance comment1"
+285 304 Comment "// balance comment2"
+306 313 Literal(Ident) "Balance"
+314 317 Literal(Ident) "int"
+318 337 Comment "// balance comment3"
+340 354 Comment "// Bio comment"
+356 359 Literal(Ident) "Bio"
+360 366 Literal(Ident) "string"
+367 379 Literal(String) "`json:\"bio\"`"
+380 398 Comment "// comment for bio"
+400 423 Comment "// comments for nothing"
+426 453 Comment "// comments for nothing too"
+456 459 Literal(Ident) "End"
+460 466 Literal(Ident) "string"
+467 468 Operator "}"
+470 484 Comment "// comments..."
+486 518 Comment "// docs for variable declaration"
+519 528 Comment "/* 123 */"
+529 538 Comment "/* 456 */"
+539 542 Keyword "var"
+543 544 Operator "("
+546 562 Comment "// docs for spec"
+564 568 Literal(Ident) "ints"
+569 570 Operator "="
+571 572 Literal(Integer) "1"
+573 574 Operator ")"
+576 593 Comment "/* 123\n\n   123\n*/"
+594 626 Comment "// docs for function declaration"
+627 631 Keyword "func"
+632 636 Literal(Ident) "docs"
+636 637 Operator "("
+637 638 Operator ")"
+639 640 Operator "{"
+640 641 Operator "}"
