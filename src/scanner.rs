@@ -799,6 +799,9 @@ mod tests {
         assert!(numeric("72.40").is_ok());
         assert!(numeric("1.e+0").is_ok());
         assert!(numeric("072.40").is_ok());
+        // A leading zero does not make a float an invalid legacy octal.
+        assert!(numeric("08.5").is_ok());
+        assert!(numeric("08e1").is_ok());
         assert!(numeric("2.71828").is_ok());
         assert!(numeric(".12345E+5").is_ok());
         assert!(numeric("0.15e+0_2").is_ok());
@@ -813,6 +816,11 @@ mod tests {
         assert!(numeric("0x1p1_0").is_ok());
 
         assert!(numeric("1p-2").is_err());
+        // The p/P exponent requires a hexadecimal mantissa, with or
+        // without a fractional part.
+        assert!(numeric("1.5p3").is_err());
+        assert!(numeric(".5p3").is_err());
+        assert!(numeric(".5p").is_err());
         assert!(numeric("1_.5").is_err());
         assert!(numeric("1._5").is_err());
         assert!(numeric("0x.p1").is_err());
@@ -848,6 +856,7 @@ mod tests {
         assert!(numeric("1E6i").is_ok());
         assert!(numeric(".25i").is_ok());
         assert!(numeric("0123i").is_ok());
+        assert!(numeric("08i").is_ok());
         assert!(numeric("0o123i").is_ok());
         assert!(numeric("0xabci").is_ok());
         assert!(numeric("1.e+0i").is_ok());
@@ -936,6 +945,8 @@ mod tests {
         assert!(rune(r#"'\U00110000'"#).is_err());
         assert!(rune("'\n'").is_err());
         assert!(rune("'a").is_err());
+        assert!(rune("'\\").is_err());
+        assert!(rune("'\\x4").is_err());
     }
 
     #[test]
@@ -970,6 +981,8 @@ mod tests {
         assert!(lit_str("\"abc").is_err());
         assert!(lit_str(r#""ends in an escaped quote\""#).is_err());
         assert!(lit_str("`abc").is_err());
+        assert!(lit_str("\"abc\\").is_err());
+        assert!(lit_str("\"\\x4").is_err());
     }
 
     #[test]

@@ -86,3 +86,44 @@ fn comment_spans_support_debug_formatting() {
     let (_, spans) = parse_source_with_tokens("// docs\npackage p").unwrap();
     assert!(format!("{:?}", spans[0]).contains("Comment"));
 }
+
+#[test]
+fn parse_file_strips_utf8_bom() {
+    let path = std::env::temp_dir().join(format!("gosyn_bom_{}.go", std::process::id()));
+    std::fs::write(&path, "\u{feff}package p\n\nfunc f() {}\n").unwrap();
+    let result = gosyn::parse_file(&path);
+    let _ = std::fs::remove_file(&path);
+
+    let file = result.expect("source with a BOM should parse");
+    assert_eq!(file.pkg_name.name, "p");
+}
+
+#[test]
+fn tokenize_testdata_snapshot() {
+    let cases = [
+        (
+            include_str!("testdata/helloworld.go"),
+            include_str!("testdata/helloworld.tokens.golden"),
+        ),
+        (
+            include_str!("testdata/docs.go"),
+            include_str!("testdata/docs.tokens.golden"),
+        ),
+        (
+            include_str!("testdata/func_docs.go"),
+            include_str!("testdata/func_docs.tokens.golden"),
+        ),
+    ];
+
+    for (source, golden) in cases {
+        let tokens = tokenize_source(source).unwrap();
+        let mut rendered = String::new();
+        for token in &tokens {
+            rendered.push_str(&format!(
+                "{} {} {:?}\n",
+                token.start, token.end, token.token
+            ));
+        }
+        assert_eq!(rendered, golden);
+    }
+}

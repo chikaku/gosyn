@@ -1,0 +1,55 @@
+0 14 /* comment */
+15 31 /* comment */
+32 39 'package'
+40 48 'testdata'
+50 78 /* comment */
+79 83 'type'
+84 90 'Person'
+91 97 'struct'
+98 99 '{'
+101 118 /* comment */
+120 123 'Age'
+124 127 'int'
+129 146 /* comment */
+148 165 /* comment */
+167 171 'Name'
+172 178 'string'
+180 203 /* comment */
+206 213 'Account'
+214 217 'int'
+218 236 /* comment */
+238 261 /* comment */
+264 283 /* comment */
+285 304 /* comment */
+306 313 'Balance'
+314 317 'int'
+318 337 /* comment */
+340 354 /* comment */
+356 359 'Bio'
+360 366 'string'
+367 379 '`json:"bio"`'
+380 398 /* comment */
+400 423 /* comment */
+426 453 /* comment */
+456 459 'End'
+460 466 'string'
+467 468 '}'
+470 484 /* comment */
+486 518 /* comment */
+519 528 /* comment */
+529 538 /* comment */
+539 542 'var'
+543 544 '('
+546 562 /* comment */
+564 568 'ints'
+569 570 '='
+571 572 '1'
+573 574 ')'
+576 593 /* comment */
+594 626 /* comment */
+627 631 'func'
+632 636 'docs'
+636 637 '('
+637 638 ')'
+639 640 '{'
+640 641 '}'
