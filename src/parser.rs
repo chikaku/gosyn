@@ -2,7 +2,7 @@ use crate::ast;
 use crate::ast::{ChanMode, ChannelType};
 use crate::scanner::Scanner;
 use crate::token::{Keyword, LitKind, Operator, Token, TokenKind};
-use crate::{Error, LexicalToken};
+use crate::{Error, TokenSpan};
 
 use std::path::Path;
 use std::rc::Rc;
@@ -12,7 +12,7 @@ use anyhow::Result;
 #[derive(Default)]
 pub struct Parser {
     scan: Scanner,
-    lexical_tokens: Option<Vec<LexicalToken>>,
+    token_spans: Option<Vec<TokenSpan>>,
 
     expr_level: i32,
     comments: Vec<Rc<ast::Comment>>, // all comments
@@ -160,14 +160,17 @@ impl Parser {
     fn scan_next(&mut self) -> Result<Option<(usize, Token)>> {
         self.prev_pos = self.scan.preback();
         let next = self.scan.next_token()?;
-        if let (Some(tokens), Some((start, token))) = (&mut self.lexical_tokens, &next) {
+        if let (Some(spans), Some((start, token))) = (&mut self.token_spans, &next) {
+            let start = *start;
             let end = self.scan.position();
             // Skip inserted semicolons and tokens reread after a rollback.
-            if *start < end && *start >= tokens.last().map_or(0, |last| last.end) {
-                tokens.push(LexicalToken {
-                    start: *start,
+            if start < end && start >= spans.last().map_or(0, |last| last.end) {
+                spans.push(TokenSpan {
+                    start,
                     end,
-                    token: token.clone(),
+                    byte_start: self.scan.byte_offset(start),
+                    byte_end: self.scan.byte_offset(end),
+                    kind: token.kind(),
                 });
             }
         }
@@ -297,10 +300,10 @@ impl Parser {
 }
 
 impl Parser {
-    pub(crate) fn parse_file_with_tokens(mut self) -> Result<(ast::File, Vec<LexicalToken>)> {
-        self.lexical_tokens = Some(Vec::new());
+    pub(crate) fn parse_file_with_tokens(mut self) -> Result<(ast::File, Vec<TokenSpan>)> {
+        self.token_spans = Some(Vec::new());
         let file = self.parse_file()?;
-        Ok((file, self.lexical_tokens.unwrap()))
+        Ok((file, self.token_spans.unwrap()))
     }
 
     /// parse source into golang file

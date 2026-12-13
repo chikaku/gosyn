@@ -10,7 +10,7 @@ pub mod token;
 
 pub use error::Error;
 pub use parser::Parser;
-use token::Token;
+use token::{Token, TokenKind};
 
 /// A lexical token and its range in the source text.
 ///
@@ -22,6 +22,24 @@ pub struct LexicalToken {
     pub start: usize,
     pub end: usize,
     pub token: Token,
+}
+
+/// A token's kind and two half-open ranges in the original source.
+///
+/// Use `start..end` to match positions in the [`ast`] and
+/// `&source[byte_start..byte_end]` to read the token text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TokenSpan {
+    /// Start offset in Unicode scalar values.
+    pub start: usize,
+    /// Exclusive end offset in Unicode scalar values.
+    pub end: usize,
+    /// Start offset in UTF-8 bytes.
+    pub byte_start: usize,
+    /// Exclusive end offset in UTF-8 bytes.
+    pub byte_end: usize,
+    /// The lexical category of the token.
+    pub kind: TokenKind,
 }
 
 /// Tokenize Go source and return each token with its source range.
@@ -36,13 +54,26 @@ pub fn parse_source<S: AsRef<str>>(source: S) -> anyhow::Result<ast::File> {
     parser::Parser::from(source).parse_file()
 }
 
-/// Parse Go source and collect its lexical tokens using the parser's scanner.
+/// Parse Go source into an AST and collect token spans in the same pass.
 ///
-/// On success, the tokens have the same order, values, and source ranges as
-/// those returned by [`tokenize_source`].
+/// Each [`TokenSpan`] has the same kind and Unicode scalar range as the
+/// corresponding token from [`tokenize_source`]. Spans appear in source order,
+/// including comments and explicit semicolons. Whitespace and automatically
+/// inserted semicolons are omitted.
+///
+/// ```
+/// let source = "package café";
+/// let (file, spans) = gosyn::parse_source_with_tokens(source)?;
+/// let name = spans[1];
+/// assert_eq!(name.start, file.pkg_name.pos);
+/// assert_eq!(name.start..name.end, 8..12);
+/// assert_eq!(name.byte_start..name.byte_end, 8..13);
+/// assert_eq!(&source[name.byte_start..name.byte_end], "café");
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn parse_source_with_tokens<S: AsRef<str>>(
     source: S,
-) -> anyhow::Result<(ast::File, Vec<LexicalToken>)> {
+) -> anyhow::Result<(ast::File, Vec<TokenSpan>)> {
     Parser::from(source).parse_file_with_tokens()
 }
 

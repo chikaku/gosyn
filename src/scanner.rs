@@ -67,6 +67,10 @@ impl Scanner {
         self.pos
     }
 
+    pub(crate) fn byte_offset(&self, pos: usize) -> usize {
+        self.indices.get(pos).copied().unwrap_or(self.source.len())
+    }
+
     pub(crate) fn preback(&self) -> (usize, bool) {
         (self.pos, self.semicolon)
     }
@@ -110,11 +114,7 @@ impl Scanner {
 
     fn next_nstr(&self, n: usize) -> &str {
         let start = self.indices[self.pos];
-        let end = self
-            .indices
-            .get(self.pos + n)
-            .copied()
-            .unwrap_or(self.source.len());
+        let end = self.byte_offset(self.pos + n);
         &self.source[start..end]
     }
 

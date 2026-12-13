@@ -22,7 +22,7 @@ fn returns_scalar_ranges_and_filters_scanner_inserted_semicolons() {
 }
 
 #[test]
-fn collected_tokens_match_tokenization_across_parser_rollbacks() {
+fn token_spans_match_tokenization_across_parser_rollbacks() {
     let source = "// package docs\n\
         package café;\n\
         type Array [N /* length */]int\n\
@@ -30,8 +30,33 @@ fn collected_tokens_match_tokenization_across_parser_rollbacks() {
         type Constraint interface { T /* union */ | U }\n\
         var greeting = \"你好\" // trailing comment";
 
-    let (file, tokens) = parse_source_with_tokens(source).unwrap();
+    let (file, spans) = parse_source_with_tokens(source).unwrap();
     assert_eq!(file.pkg_name.name, "café");
     assert_eq!(file.decl.len(), 4);
-    assert_eq!(tokens, tokenize_source(source).unwrap());
+
+    let tokens = tokenize_source(source).unwrap();
+    assert_eq!(spans.len(), tokens.len());
+    for (span, token) in spans.iter().zip(&tokens) {
+        assert_eq!(span.kind, token.token.kind());
+        assert_eq!(span.start..span.end, token.start..token.end);
+        let text = &source[span.byte_start..span.byte_end];
+        assert_eq!(text, token_text(source, token));
+    }
+}
+
+#[test]
+fn token_spans_track_multibyte_text_through_eof() {
+    let source = "// 🦀\npackage café";
+    let (file, spans) = parse_source_with_tokens(source).unwrap();
+    let name = spans.last().unwrap();
+    assert_eq!(name.start, file.pkg_name.pos);
+    assert_eq!(name.start..name.end, 13..17);
+    assert_eq!(name.byte_start..name.byte_end, 16..source.len());
+    assert_eq!(&source[name.byte_start..name.byte_end], "café");
+}
+
+#[test]
+fn comment_spans_support_debug_formatting() {
+    let (_, spans) = parse_source_with_tokens("// docs\npackage p").unwrap();
+    assert!(format!("{:?}", spans[0]).contains("Comment"));
 }
