@@ -56,6 +56,32 @@ fn token_spans_track_multibyte_text_through_eof() {
 }
 
 #[test]
+fn literal_spans_preserve_spelling_and_both_offsets() {
+    let literals = [
+        r#""日\n🙂\u65e5\x42\101\"""#,
+        "`文\n🙂`",
+        "'界'",
+        r"'\U0001F600'",
+        "0x1.fp+4i",
+        "0b101_001",
+        ".5e-2",
+    ];
+    for literal in literals {
+        let source = format!("package café\n/* 文\n🙂 */ var 字 = {literal};");
+        let (_, spans) = parse_source_with_tokens(&source).unwrap();
+        let [.., value, semicolon] = spans.as_slice() else {
+            panic!("expected a literal and semicolon");
+        };
+        assert_eq!(&source[value.byte_start..value.byte_end], literal);
+        assert_eq!(value.start, source[..value.byte_start].chars().count());
+        assert_eq!(value.end, source.chars().count() - 1);
+        assert_eq!(semicolon.start, value.end);
+        assert_eq!(semicolon.byte_start, value.byte_end);
+        assert_eq!(semicolon.byte_end, source.len());
+    }
+}
+
+#[test]
 fn comment_spans_support_debug_formatting() {
     let (_, spans) = parse_source_with_tokens("// docs\npackage p").unwrap();
     assert!(format!("{:?}", spans[0]).contains("Comment"));

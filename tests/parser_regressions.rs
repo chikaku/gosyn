@@ -194,11 +194,15 @@ fn qualified_type_position_starts_at_the_package_name() {
 
 #[test]
 fn preserves_error_locations_after_multiline_type_arguments() {
-    let source = "package p\nfunc f(Box[\n int,\n]) {\n @\n}\n";
-    let error = parse_source(source).unwrap_err();
-    let Error::Else { location, .. } = error.downcast_ref::<Error>().unwrap() else {
-        panic!("expected a scanner error: {error}");
-    };
+    for source in [
+        "package p\nfunc f(Box[\n int,\n]) {\n @\n}\n",
+        "package p\ntype G[\n /* 文\n字 */ T any] []T\n @\n",
+    ] {
+        let error = parse_source(source).unwrap_err();
+        let Error::Else { location, .. } = error.downcast_ref::<Error>().unwrap() else {
+            panic!("expected a scanner error: {error}");
+        };
 
-    assert_eq!(*location, (4, 1));
+        assert_eq!(*location, (4, 1), "{source}");
+    }
 }

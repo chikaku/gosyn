@@ -1,6 +1,6 @@
 use crate::ast;
 use crate::ast::{ChanMode, ChannelType};
-use crate::scanner::Scanner;
+use crate::scanner::{Checkpoint, Scanner};
 use crate::token::{Keyword, LitKind, Operator, Token, TokenKind};
 use crate::{Error, TokenSpan};
 
@@ -19,7 +19,7 @@ pub struct Parser {
     lead_comments: Vec<Rc<ast::Comment>>,
     lead_comment_end_line: Option<usize>,
     current: Option<(usize, Token)>,
-    prev_pos: (usize, bool), // save previous token position for rollback
+    prev_pos: Checkpoint,
     is_started: bool,
 }
 
@@ -148,28 +148,29 @@ impl Parser {
         }
     }
 
-    fn preback(&self) -> (usize, bool) {
+    fn preback(&self) -> Checkpoint {
         self.prev_pos
     }
 
-    fn goback(&mut self, prev: (usize, bool)) {
-        self.scan.goback(prev);
+    fn goback(&mut self, prev: Checkpoint) {
+        self.scan.restore(prev);
         self.current = self.scan_next().unwrap();
     }
 
     fn scan_next(&mut self) -> Result<Option<(usize, Token)>> {
-        self.prev_pos = self.scan.preback();
+        self.prev_pos = self.scan.checkpoint();
         let next = self.scan.next_token()?;
         if let (Some(spans), Some((start, token))) = (&mut self.token_spans, &next) {
             let start = *start;
             let end = self.scan.position();
             // Skip inserted semicolons and tokens reread after a rollback.
             if start < end && start >= spans.last().map_or(0, |last| last.end) {
+                let byte_end = self.scan.byte_position();
                 spans.push(TokenSpan {
                     start,
                     end,
-                    byte_start: self.scan.byte_offset(start),
-                    byte_end: self.scan.byte_offset(end),
+                    byte_start: byte_end - token.str_len(),
+                    byte_end,
                     kind: token.kind(),
                 });
             }
