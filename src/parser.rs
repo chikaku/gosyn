@@ -424,7 +424,7 @@ impl Parser {
 
         let name = self.identifier()?;
         let typ_params = if self.current_is(Operator::BarackLeft) {
-            self.parse_type_parameters()?.0
+            self.parse_type_parameters()?
         } else {
             Default::default()
         };
@@ -493,7 +493,10 @@ impl Parser {
                 let start2 = self.preback();
 
                 let mut x = ast::Expression::Ident(self.identifier()?);
-                if !self.current_is(Operator::BarackRight) {
+                // In [T [N]E] and [T []E], the second '[' starts the constraint.
+                // An index or slice expression cannot be a constant array length.
+                if self.current_not(Operator::BarackLeft) && self.current_not(Operator::BarackRight)
+                {
                     self.inc_expr_level()?;
                     let p = self.primary_expression(Some(x))?;
                     x = self.binary_expression(Some(p), 0)?;
@@ -503,7 +506,7 @@ impl Parser {
                 let (pname, ptype) = extract(x, self.current_is(Operator::Comma));
                 if pname.is_some() && (ptype.is_some() || !self.current_is(Operator::BarackRight)) {
                     self.goback(start);
-                    let params = self.type_parameters()?;
+                    let params = self.parse_type_parameters()?;
                     // Keep type parameter comments off fields and subsequent declarations.
                     self.clear_lead_comments();
                     let alias = self.skipped(Operator::Assign)?;
@@ -751,14 +754,13 @@ impl Parser {
         }
     }
 
-    fn parse_type_parameters(&mut self) -> Result<(ast::FieldList, bool)> {
+    fn parse_type_parameters(&mut self) -> Result<ast::FieldList> {
         let mut fs = ast::FieldList::default();
         let pos0 = self.expect(Operator::BarackLeft)?;
         if self.current_is(Operator::BarackRight) {
             return Err(self.else_error("type parameter list cannot be empty"));
         }
 
-        let mut extra_comma = false;
         while !self.current_is(Operator::BarackRight) {
             fs.list.push(ast::Field {
                 name: self.identifier_list(None)?,
@@ -767,12 +769,14 @@ impl Parser {
                 comments: Default::default(),
             });
 
-            extra_comma = self.skipped(Operator::Comma)?;
+            if !self.skipped(Operator::Comma)? {
+                break;
+            }
         }
 
         let pos1 = self.expect(Operator::BarackRight)?;
         fs.pos = Some((pos0, pos1));
-        Ok((fs, extra_comma))
+        Ok(fs)
     }
 
     fn func_type(&mut self) -> Result<ast::FuncType> {
@@ -951,6 +955,11 @@ impl Parser {
         let pos = self.current_pos();
         let under_type = self.skipped(Operator::Tiled)?;
         let typ = self.type_()?;
+        if let ast::Expression::TypeArray(array) = &typ {
+            if let ast::Expression::Ellipsis(dots) = array.len.as_ref() {
+                return Err(self.else_error_at(dots.pos, "expected an explicit array length"));
+            }
+        }
         Ok(match under_type {
             false => typ,
             true => {
@@ -1425,23 +1434,15 @@ impl Parser {
     /// Parameters     = "(" [ ParameterList [ "," ] ] ")" .
     /// ParameterList  = ParameterDecl { "," ParameterDecl } .
     fn parameters(&mut self) -> Result<ast::FieldList> {
-        self.params_list(Operator::ParenLeft, Operator::ParenRight)
-    }
-
-    fn type_parameters(&mut self) -> Result<ast::FieldList> {
-        self.params_list(Operator::BarackLeft, Operator::BarackRight)
-    }
-
-    fn params_list(&mut self, open: Operator, close: Operator) -> Result<ast::FieldList> {
-        let pos0 = self.expect(open)?;
+        let pos0 = self.expect(Operator::ParenLeft)?;
 
         let mut list = vec![];
-        while !self.current_is(close) {
+        while !self.current_is(Operator::ParenRight) {
             self.parse_parameter_decl(&mut list)?;
             self.skipped(Operator::Comma)?; // extra comma
         }
 
-        let pos = Some((pos0, self.expect(close)?));
+        let pos = Some((pos0, self.expect(Operator::ParenRight)?));
         Ok(ast::FieldList { pos, list })
     }
 
