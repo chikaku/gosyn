@@ -1127,36 +1127,7 @@ impl Parser {
                 },
 
                 Some((_, Token::Operator(Operator::BarackLeft))) => {
-                    let (op, mut index) = self.parse_slice_index_or_type_inst()?;
-                    let pos = (pos, self.expect(Operator::BarackRight)?);
-                    let left = Box::new(x);
-
-                    x = match op {
-                        None => {
-                            let index = Box::new(index.pop().unwrap().unwrap()); // FIXME: avoid unwrap
-                            ast::Expression::Index(ast::Index { pos, left, index })
-                        }
-                        Some(Operator::Comma) => {
-                            let indices = index.into_iter().flatten().collect();
-                            ast::Expression::IndexList(ast::IndexList { pos, left, indices })
-                        }
-                        Some(Operator::Colon) => {
-                            let len = index.len();
-                            let i3 = index.pop().unwrap_or(None).map(Box::new);
-                            let i2 = index.pop().unwrap_or(None).map(Box::new);
-                            let i1 = index.pop().unwrap_or(None).map(Box::new);
-
-                            let index = match len {
-                                3 => [i1, i2, i3],
-                                2 => [i2, i3, None],
-                                1 => [i3, None, None],
-                                _ => unreachable!("len should less then 3"),
-                            };
-
-                            ast::Expression::Slice(ast::Slice { pos, left, index })
-                        }
-                        _ => unreachable!("bad operator"),
-                    };
+                    x = self.parse_index_or_slice(x)?;
                 }
 
                 Some((_, Token::Operator(Operator::ParenLeft))) => {
@@ -1310,68 +1281,69 @@ impl Parser {
         }
     }
 
-    fn parse_slice_index_or_type_inst(
-        &mut self,
-    ) -> Result<(Option<Operator>, Vec<Option<ast::Expression>>)> {
-        self.next()?;
-
-        let mut colon = 0;
-        let mut index = vec![];
-
-        if self.skipped(Operator::Colon)? {
-            colon += 1;
-            index.push(None);
-            if self.current_is(Operator::BarackRight) {
-                return Ok((Some(Operator::Colon), index));
-            }
+    fn parse_index_or_slice(&mut self, left: ast::Expression) -> Result<ast::Expression> {
+        let open = self.expect(Operator::BarackLeft)?;
+        let left = Box::new(left);
+        let omitted_low = self.skipped(Operator::Colon)?;
+        if omitted_low && self.current_is(Operator::BarackRight) {
+            let pos = (open, self.expect(Operator::BarackRight)?);
+            let index = [None, None, None];
+            return Ok(ast::Expression::Slice(ast::Slice { pos, left, index }));
         }
 
-        // [:... [...
-        index.push(Some(self.parse_next_level_expr()?));
-        if self.current_is(Operator::BarackRight) {
-            let op = (colon > 0).then_some(Operator::Colon);
-            return Ok((op, index));
-        }
-
-        match &self.current {
-            Some((_, Token::Operator(Operator::Comma))) => {
-                // [a, ...
-                // TypeArgs = "[" TypeList [ "," ] "]" -- allow trailing comma.
-                while self.skipped(Operator::Comma)? {
-                    if self.current_is(Operator::BarackRight) {
+        let first = self.parse_next_level_expr()?;
+        if self.skipped(Operator::Comma)? {
+            // A single type argument with a trailing comma still produces an Index.
+            if omitted_low || self.current_not(Operator::BarackRight) {
+                let mut indices = vec![first];
+                while self.current_not(Operator::BarackRight) {
+                    indices.push(self.parse_next_level_expr()?);
+                    if !self.skipped(Operator::Comma)? {
                         break;
                     }
-                    index.push(Some(self.parse_next_level_expr()?));
                 }
-                // go/ast uses IndexListExpr only for >= 2 type args.
-                let op = (index.len() > 1).then_some(Operator::Comma);
-                Ok((op, index))
+                let pos = (open, self.expect(Operator::BarackRight)?);
+                return Ok(ast::Expression::IndexList(ast::IndexList {
+                    pos,
+                    left,
+                    indices,
+                }));
             }
-            // [:a:... [a:...
-            Some((_, Token::Operator(Operator::Colon))) => {
-                self.next()?;
-                if self.current_is(Operator::BarackRight) {
-                    return Ok((Some(Operator::Colon), index)); // [:a] [a:]
+        } else if self.skipped(Operator::Colon)? {
+            let first = Some(Box::new(first));
+            let second = if self.current_is(Operator::BarackRight) {
+                None
+            } else {
+                Some(Box::new(self.parse_next_level_expr()?))
+            };
+            let mut index = if omitted_low {
+                [None, first, second]
+            } else {
+                [first, second, None]
+            };
+            if self.current_not(Operator::BarackRight) {
+                if omitted_low {
+                    return Err(
+                        self.else_error_at(self.current_pos(), "expect ] in slice [:a:b...")
+                    );
                 }
-
-                index.push(Some(self.parse_next_level_expr()?));
-                if self.current_is(Operator::BarackRight) {
-                    return Ok((Some(Operator::Colon), index)); // [:a:b] [a:b]
-                }
-
-                if index.len() == 3 {
-                    let pos = self.current_pos();
-                    return Err(self.else_error_at(pos, "expect ] in slice [:a:b..."));
-                }
-
                 self.expect(Operator::Colon)?;
-                index.push(Some(self.parse_next_level_expr()?));
-                Ok((Some(Operator::Colon), index))
+                index[2] = Some(Box::new(self.parse_next_level_expr()?));
             }
-            _ => {
-                let current = self.current.take();
-                Err(self.unexpected(&[Operator::Colon, Operator::Comma], current))
-            }
+            let pos = (open, self.expect(Operator::BarackRight)?);
+            return Ok(ast::Expression::Slice(ast::Slice { pos, left, index }));
+        } else if self.current_not(Operator::BarackRight) {
+            let current = self.current.take();
+            return Err(self.unexpected(&[Operator::Colon, Operator::Comma], current));
+        }
+
+        let pos = (open, self.expect(Operator::BarackRight)?);
+        let index = Box::new(first);
+        if omitted_low {
+            let index = [None, Some(index), None];
+            Ok(ast::Expression::Slice(ast::Slice { pos, left, index }))
+        } else {
+            Ok(ast::Expression::Index(ast::Index { pos, left, index }))
         }
     }
 
@@ -1452,7 +1424,7 @@ impl Parser {
 
         let mut list = vec![];
         while !self.current_is(close) {
-            list.extend(self.parse_parameter_decl()?);
+            self.parse_parameter_decl(&mut list)?;
             self.skipped(Operator::Comma)?; // extra comma
         }
 
@@ -1461,128 +1433,66 @@ impl Parser {
     }
 
     /// ParameterDecl = [ IdentifierList ] [ "..." ] Type .
-    fn parse_parameter_decl(&mut self) -> Result<Vec<ast::Field>> {
-        // "..." Type
-        if self.current_is(Operator::DotDotDot) {
-            let pos = self.expect(Operator::DotDotDot)?;
-            let elt = Some(Box::new(self.type_()?));
-            let typ = ast::Expression::Ellipsis(ast::Ellipsis { pos, elt });
-            return Ok(vec![typ.into()]);
-        }
-
-        // Type
-        if self.current_not(LitKind::Ident) {
-            let typ = self.type_()?;
-            return Ok(vec![typ.into()]);
-        }
-
-        let mut end_with_comma = false;
-        let mut id_list = vec![self.identifier()?];
-
-        loop {
-            match self.current_kind()? {
-                TokenKind::Operator(Operator::ParenRight) => {
-                    // Type1, Type2) | Type1, Type2,)
-                    return Ok(id_list.into_iter().map(|id| id.into()).collect());
-                }
-                TokenKind::Operator(Operator::BarackLeft) => {
-                    if end_with_comma {
-                        // a, b, []
-                        let mut list = id_list.into_iter().map(|id| id.into()).collect::<Vec<_>>();
-                        list.push(self.type_()?.into());
-                        return Ok(list);
-                    }
-
-                    match self.array_or_typeargs()? {
-                        ast::Expression::Index(mut typ) => {
-                            // Type1, Type2[Args]
-                            let id = id_list.pop().unwrap(); // FIXME: avoid unwrap
-                            typ.left = Box::new(ast::Expression::Ident(id));
-                            let typ = ast::Expression::Index(typ);
-
-                            let mut list =
-                                id_list.into_iter().map(|id| id.into()).collect::<Vec<_>>();
-                            list.push(typ.into());
-                            return Ok(list);
-                        }
-                        typ => {
-                            // a, b [N]T
-                            let name = id_list;
-                            return Ok(vec![ast::Field {
-                                name,
-                                typ,
-                                tag: None,
-                                comments: Default::default(),
-                            }]);
-                        }
-                    }
-                }
-                TokenKind::Operator(Operator::DotDotDot) => {
-                    if end_with_comma {
-                        // a, b, ...Type
-                        let pos = self.expect(Operator::DotDotDot)?;
-                        let elt = Some(Box::new(self.type_()?));
-                        let typ = ast::Expression::Ellipsis(ast::Ellipsis { pos, elt });
-
-                        let mut list = id_list.into_iter().map(|id| id.into()).collect::<Vec<_>>();
-                        list.push(typ.into());
-                        return Ok(list);
-                    }
-
-                    if id_list.len() > 1 {
-                        return Err(self.else_error("ellipsis type should have only one parameter"));
-                    }
-
-                    // a ...Type
-                    let name = id_list;
-                    let pos = self.expect(Operator::DotDotDot)?;
-                    let elt = Some(Box::new(self.type_()?));
-                    let typ = ast::Ellipsis { pos, elt };
-                    let typ = ast::Expression::Ellipsis(typ);
-                    return Ok(vec![ast::Field {
-                        name,
-                        typ,
-                        tag: None,
-                        comments: Default::default(),
-                    }]);
-                }
-                TokenKind::Operator(Operator::Dot) => {
-                    if end_with_comma {
-                        return Err(self.else_error("unexpected '.' after ','"));
-                    }
-
-                    let pkg = id_list.pop();
-                    let typ = self.qualified_ident(pkg)?;
-                    let mut list = id_list.into_iter().map(Into::into).collect::<Vec<_>>();
-                    list.push(typ.into());
-                    return Ok(list);
-                }
-                TokenKind::Operator(Operator::Comma) => {
-                    self.next()?;
-                    end_with_comma = true;
-                    if self.current_is(LitKind::Ident) {
-                        id_list.push(self.identifier()?);
-                        end_with_comma = false;
-                    }
-                }
-                _ => {
-                    if end_with_comma {
-                        // a, b, Type
-                        return Ok(id_list.into_iter().map(|id| id.into()).collect::<Vec<_>>());
-                    }
-
-                    // a, b Type
-                    let typ = self.parse_type_elem()?;
-                    let name = id_list;
-                    return Ok(vec![ast::Field {
-                        name,
-                        typ,
-                        tag: None,
-                        comments: Default::default(),
-                    }]);
+    fn parse_parameter_decl(&mut self, fields: &mut Vec<ast::Field>) -> Result<()> {
+        let mut names = Vec::new();
+        if self.current_is(LitKind::Ident) {
+            names = vec![self.identifier()?];
+            let mut trailing_comma = false;
+            while self.skipped(Operator::Comma)? {
+                trailing_comma = self.current_not(LitKind::Ident);
+                if !trailing_comma {
+                    names.push(self.identifier()?);
                 }
             }
+
+            // In (T, U) and (T, []U) the identifiers are separate unnamed types.
+            let next = self.current_kind()?;
+            if trailing_comma && next == TokenKind::Operator(Operator::Dot) {
+                return Err(self.else_error("unexpected '.' after ','"));
+            }
+            if trailing_comma || next == TokenKind::Operator(Operator::ParenRight) {
+                fields.extend(names.into_iter().map(ast::Field::from));
+                return Ok(());
+            }
         }
+
+        let typ = if self.current_is(Operator::DotDotDot) {
+            if names.len() > 1 {
+                return Err(self.else_error("ellipsis type should have only one parameter"));
+            }
+            let pos = self.expect(Operator::DotDotDot)?;
+            let elt = Some(Box::new(self.type_()?));
+            ast::Expression::Ellipsis(ast::Ellipsis { pos, elt })
+        } else if names.is_empty() {
+            self.type_()?
+        } else if self.current_is(Operator::Dot) {
+            // In (T, pkg.U) only the last identifier belongs to the selector.
+            let typ = self.qualified_ident(names.pop())?;
+            fields.extend(names.into_iter().map(ast::Field::from));
+            fields.push(typ.into());
+            return Ok(());
+        } else if self.current_is(Operator::BarackLeft) {
+            match self.array_or_typeargs()? {
+                ast::Expression::Index(mut index) => {
+                    // (T, U[V]) contains two unnamed types.
+                    *index.left = ast::Expression::Ident(names.pop().unwrap());
+                    fields.extend(names.into_iter().map(ast::Field::from));
+                    fields.push(ast::Expression::Index(index).into());
+                    return Ok(());
+                }
+                typ => typ,
+            }
+        } else {
+            self.parse_type_elem()?
+        };
+
+        fields.push(ast::Field {
+            name: names,
+            typ,
+            tag: None,
+            comments: Default::default(),
+        });
+        Ok(())
     }
 
     /// x [n]E or x[n,], x[n1, n2], ...
@@ -1763,7 +1673,13 @@ impl Parser {
     }
 
     fn parse_simple_stmt(&mut self) -> Result<ast::Statement> {
-        let left = self.expression_list()?;
+        // Keep the last expression outside the list until we know this is an assignment.
+        let mut expr = self.expression()?;
+        let mut left = Vec::new();
+        while self.skipped(Operator::Comma)? {
+            left.push(expr);
+            expr = self.expression()?;
+        }
         let (pos, tok) = match &self.current {
             Some((pos, tok)) => (*pos, tok),
             _ => return Err(self.else_error("unexpected EOF")),
@@ -1786,6 +1702,12 @@ impl Parser {
                 | Operator::AndNotAssign),
             ) => {
                 self.next()?;
+                let left = if left.is_empty() {
+                    vec![expr]
+                } else {
+                    left.push(expr);
+                    left
+                };
                 let is_range = self.current_is(Keyword::Range);
                 let is_assign = op == Operator::Assign || op == Operator::Define;
                 let right = match is_range && is_assign {
@@ -1806,7 +1728,9 @@ impl Parser {
                 return Ok(ast::Statement::Assign(assign));
             }
             _ => {
-                let expr = self.check_single_expr(left)?;
+                if let Some(first) = left.first() {
+                    return Err(self.else_error_at(first.pos(), "expect single expression"));
+                }
                 match self.current {
                     Some((_, Token::Operator(Operator::Colon))) => match expr {
                         ast::Expression::Ident(name) => {
@@ -2781,6 +2705,13 @@ mod test {
         };
 
         params("()")?;
+        let types = params("(T, pkg.U, V[W], []X)")?;
+        assert_eq!(types.list.len(), 4);
+        assert!(types.list.iter().all(|field| field.name.is_empty()));
+        assert_ident(&types.list[0].typ, "T");
+        assert!(matches!(types.list[1].typ, Expression::Selector(_)));
+        assert!(matches!(types.list[2].typ, Expression::Index(_)));
+        assert!(matches!(types.list[3].typ, Expression::TypeSlice(_)));
         params("(S[T])")?;
         params("(bool)")?;
         params("(a bool)")?;
@@ -2791,11 +2722,22 @@ mod test {
         params("(a.b, c.d)")?;
         params("(int, int, bool)")?;
         params("(a, b int, c bool)")?;
-        params("(int, bool, ...int)")?;
+        let unnamed = params("(int, bool, ...int)")?;
+        assert_eq!(unnamed.list.len(), 3);
+        assert!(unnamed.list.iter().all(|field| field.name.is_empty()));
+        assert_ident(&unnamed.list[0].typ, "int");
+        assert_ident(&unnamed.list[1].typ, "bool");
+        assert!(matches!(unnamed.list[2].typ, Expression::Ellipsis(_)));
         params("(a, _ int, z float32)")?;
         params("(a, b int, z float32)")?;
         params("(prefix string, values ...int)")?;
-        params("(a, b int, z float64, opt ...T)")?;
+        let named = params("(a, b int, z float64, opt ...T)")?;
+        assert_eq!(named.list.len(), 3);
+        assert_eq!(named.list[0].name.len(), 2);
+        assert_eq!(named.list[0].name[0].name, "a");
+        assert_eq!(named.list[0].name[1].name, "b");
+        assert_eq!(named.list[1].name[0].name, "z");
+        assert_eq!(named.list[2].name[0].name, "opt");
 
         let check = |s| {
             let mut ps = new_started_parser(s);
@@ -3048,21 +2990,27 @@ mod test {
 
     #[test]
     fn parse_slice_index() -> Result<()> {
-        let slice = |s| {
-            let mut parser = new_started_parser(s);
-            let slice = parser.parse_slice_index_or_type_inst()?;
-            parser.expect(Operator::BarackRight)?;
-            finish(&mut parser)?;
-            Ok(slice)
-        };
-
-        slice("[a]")?;
-        slice("[:]")?;
-        slice("[a:]")?;
-        slice("[:a]")?;
-        slice("[a:b]")?;
-        slice("[:a:b]")?;
-        slice("[a:b:c]")?;
+        let slice = |s| parse_expression_complete(&format!("x{s}"));
+        for (source, expected) in [
+            ("[:]", [None, None, None]),
+            ("[a:]", [Some("a"), None, None]),
+            ("[:a]", [None, Some("a"), None]),
+            ("[a:b]", [Some("a"), Some("b"), None]),
+            ("[:a:b]", [None, Some("a"), Some("b")]),
+            ("[a:b:c]", [Some("a"), Some("b"), Some("c")]),
+        ] {
+            let Expression::Slice(expr) = slice(source)? else {
+                panic!("expected a slice for {source}");
+            };
+            assert_eq!(expr.pos, (1, source.len()));
+            for (bound, name) in expr.index.iter().zip(expected) {
+                match (bound, name) {
+                    (Some(bound), Some(name)) => assert_ident(bound, name),
+                    (None, None) => {}
+                    _ => panic!("unexpected slice bound for {source}"),
+                }
+            }
+        }
 
         assert!(slice("[]").is_err());
         assert!(slice("[::]").is_err());
@@ -3518,7 +3466,11 @@ mod test {
         assign("f2 := func() { go f1() }", (1, 1))?;
         assign("_ = &S[K, V]{a.b.c[0], nil}", (1, 1))?;
         assign("_ = &PeerInfo{time.Now(), '1'}", (1, 1))?;
-        assign("one, two, three = '一', '二', '三'", (3, 3))?;
+        let multi = assign("one, two, three = '一', '二', '三'", (3, 3))?;
+        for (expr, name) in multi.left.iter().zip(["one", "two", "three"]) {
+            assert_ident(expr, name);
+        }
+        assert!(parse_statement_complete("a, b++").is_err());
 
         for (source, expected) in [
             ("value = other", Operator::Assign),
