@@ -1292,9 +1292,9 @@ impl Parser {
         }
 
         let first = self.parse_next_level_expr()?;
-        if self.skipped(Operator::Comma)? {
+        if !omitted_low && self.skipped(Operator::Comma)? {
             // A single type argument with a trailing comma still produces an Index.
-            if omitted_low || self.current_not(Operator::BarackRight) {
+            if self.current_not(Operator::BarackRight) {
                 let mut indices = vec![first];
                 while self.current_not(Operator::BarackRight) {
                     indices.push(self.parse_next_level_expr()?);
@@ -1312,6 +1312,12 @@ impl Parser {
         } else if self.skipped(Operator::Colon)? {
             let first = Some(Box::new(first));
             let second = if self.current_is(Operator::BarackRight) {
+                if omitted_low {
+                    return Err(self.else_error_at(
+                        self.current_pos(),
+                        "final index required in 3-index slice",
+                    ));
+                }
                 None
             } else {
                 Some(Box::new(self.parse_next_level_expr()?))
@@ -1334,7 +1340,12 @@ impl Parser {
             return Ok(ast::Expression::Slice(ast::Slice { pos, left, index }));
         } else if self.current_not(Operator::BarackRight) {
             let current = self.current.take();
-            return Err(self.unexpected(&[Operator::Colon, Operator::Comma], current));
+            let expected = if omitted_low {
+                [Operator::Colon, Operator::BarackRight]
+            } else {
+                [Operator::Colon, Operator::Comma]
+            };
+            return Err(self.unexpected(&expected, current));
         }
 
         let pos = (open, self.expect(Operator::BarackRight)?);
@@ -1442,6 +1453,10 @@ impl Parser {
                 trailing_comma = self.current_not(LitKind::Ident);
                 if !trailing_comma {
                     names.push(self.identifier()?);
+                } else if self.current_is(Operator::Comma) {
+                    return Err(
+                        self.else_error_at(self.current_pos(), "unexpected ',' in parameter list")
+                    );
                 }
             }
 
@@ -2717,6 +2732,7 @@ mod test {
         params("(a bool)")?;
         params("(func())")?;
         params("(a,\n b,\n)")?;
+        params("(a, b int,)")?;
         params("(a ...bool)")?;
         params("(a, b, c bool)")?;
         params("(a.b, c.d)")?;
@@ -2746,6 +2762,9 @@ mod test {
         };
 
         assert!(check("(,)").is_err());
+        for source in ["(a,,b T)", "(a,,b)", "(a,b,,c int)", "(a, /* gap */ ,)"] {
+            assert!(check(source).is_err(), "{source}");
+        }
         assert!(check("(...)").is_err());
         assert!(check("(a, ...)").is_err());
         assert!(check("(...int, bool)").is_err());
@@ -2991,6 +3010,14 @@ mod test {
     #[test]
     fn parse_slice_index() -> Result<()> {
         let slice = |s| parse_expression_complete(&format!("x{s}"));
+
+        let Expression::IndexList(list) = slice("[a, b,]")? else {
+            panic!("expected an index list for x[a, b,]");
+        };
+        assert_eq!(list.indices.len(), 2);
+        assert_ident(&list.indices[0], "a");
+        assert_ident(&list.indices[1], "b");
+
         for (source, expected) in [
             ("[:]", [None, None, None]),
             ("[a:]", [Some("a"), None, None]),
@@ -3016,6 +3043,9 @@ mod test {
         assert!(slice("[::]").is_err());
         assert!(slice("[a::b]").is_err());
         assert!(slice("[a:b:]").is_err());
+        for source in ["[:a,]", "[:a,b]", "[:a:]"] {
+            assert!(slice(source).is_err(), "{source}");
+        }
 
         Ok(())
     }
