@@ -178,7 +178,7 @@ fn comments_crossing_parser_backtracking_do_not_leak() {
             "/* length */",
         ),
         (
-            "package p\ntype Generic[T /* parameter */ any] []T\n\nfunc after() {}\n",
+            "package p\ntype Generic[T /* parameter */ any] []T\nfunc after() {}\n",
             "/* parameter */",
         ),
         (
@@ -207,11 +207,15 @@ fn comments_crossing_parser_backtracking_do_not_leak() {
 }
 
 #[test]
-#[ignore = "known regression: type parameter comments leak into the first struct field"]
 fn type_parameter_comments_do_not_attach_to_struct_fields() {
-    for comment in ["// 注\r\n", "\n// lead\n"] {
-        let source =
-            format!("package café\ntype A[{comment}T any] struct {{ A T; B map[int]T }}\n");
+    for (params, field_comment) in [
+        ("// 注\r\nT any", None),
+        ("\n// lead\nT any", None),
+        ("T any, // trailing\n", None),
+        ("/* parameter */ T any", Some("/* field */")),
+    ] {
+        let doc = field_comment.unwrap_or_default();
+        let source = format!("package café\ntype A[{params}] struct {{ {doc}A T; B map[int]T }}\n");
         let file = parse_source(&source).unwrap();
         let Declaration::Type(types) = &file.decl[0] else {
             panic!("expected a type declaration");
@@ -220,9 +224,13 @@ fn type_parameter_comments_do_not_attach_to_struct_fields() {
             panic!("expected a struct type");
         };
         assert_eq!(structure.fields.len(), 2);
-        for field in &structure.fields {
-            assert!(field.comments.is_empty(), "{source:?} {field:?}");
-        }
+        assert_eq!(
+            comment_texts(&structure.fields[0].comments),
+            field_comment.as_slice(),
+            "{source:?}"
+        );
+        assert!(structure.fields[1].comments.is_empty());
+        assert!(file.comments.iter().any(|c| params.contains(&c.text)));
     }
 }
 

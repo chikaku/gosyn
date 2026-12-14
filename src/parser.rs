@@ -504,6 +504,8 @@ impl Parser {
                 if pname.is_some() && (ptype.is_some() || !self.current_is(Operator::BarackRight)) {
                     self.goback(start);
                     let params = self.type_parameters()?;
+                    // Keep type parameter comments off fields and subsequent declarations.
+                    self.clear_lead_comments();
                     let alias = self.skipped(Operator::Assign)?;
                     let typ = self.type_()?;
                     return Ok(ast::TypeSpec { docs, alias, name, typ, params });
