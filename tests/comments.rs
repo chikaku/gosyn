@@ -34,9 +34,15 @@ fn assigns_lead_comments_at_line_boundaries() {
         },
         Case {
             name: "line comment separated by a blank line",
-            source: "\n// detached\n\npackage p\n",
+            source: "// detached\n\npackage p\n",
             docs: &[],
             all: &["// detached"],
+        },
+        Case {
+            name: "blank line separates the first comment from package docs",
+            source: "// detached\n\n// package docs\npackage p\n",
+            docs: &["// package docs"],
+            all: &["// detached", "// package docs"],
         },
         Case {
             name: "multiline block comment before the package with CRLF",
@@ -178,7 +184,7 @@ fn comments_crossing_parser_backtracking_do_not_leak() {
             "/* length */",
         ),
         (
-            "package p\ntype Generic[T /* parameter */ any] []T\n\nfunc after() {}\n",
+            "package p\ntype Generic[T /* parameter */ any] []T\nfunc after() {}\n",
             "/* parameter */",
         ),
         (
@@ -203,6 +209,34 @@ fn comments_crossing_parser_backtracking_do_not_leak() {
         let comments = comment_texts(&file.comments);
         assert!(!comments.is_empty());
         assert!(comments.iter().all(|comment| *comment == expected_comment));
+    }
+}
+
+#[test]
+fn type_parameter_comments_do_not_attach_to_struct_fields() {
+    for (params, field_comment) in [
+        ("// 注\r\nT any", None),
+        ("\n// lead\nT any", None),
+        ("T any, // trailing\n", None),
+        ("/* parameter */ T any", Some("/* field */")),
+    ] {
+        let doc = field_comment.unwrap_or_default();
+        let source = format!("package café\ntype A[{params}] struct {{ {doc}A T; B map[int]T }}\n");
+        let file = parse_source(&source).unwrap();
+        let Declaration::Type(types) = &file.decl[0] else {
+            panic!("expected a type declaration");
+        };
+        let Expression::TypeStruct(structure) = &types.specs[0].typ else {
+            panic!("expected a struct type");
+        };
+        assert_eq!(structure.fields.len(), 2);
+        assert_eq!(
+            comment_texts(&structure.fields[0].comments),
+            field_comment.as_slice(),
+            "{source:?}"
+        );
+        assert!(structure.fields[1].comments.is_empty());
+        assert!(file.comments.iter().any(|c| params.contains(&c.text)));
     }
 }
 

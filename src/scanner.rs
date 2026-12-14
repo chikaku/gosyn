@@ -15,46 +15,39 @@ use unic_ucd_category::GeneralCategory;
 
 #[derive(Default)]
 pub struct Scanner {
-    pos: usize, // index as chars
+    pos: usize,      // Unicode scalar offset used by the AST
+    byte_pos: usize, // UTF-8 offset used to slice the source
     semicolon: bool,
-    lines: Vec<usize>,
-
+    lines: Vec<usize>, // Line starts in character offsets, beginning with line 2
     source: String,
     path: PathBuf,
-    chars: Vec<char>,
-    indices: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Checkpoint {
+    pos: usize,
+    byte_pos: usize,
+    semicolon: bool,
+    lines: usize,
 }
 
 impl Scanner {
     pub(crate) fn from<S: AsRef<str>>(s: S) -> Self {
-        let path = "<input>".into();
-        let source = s.as_ref().to_string();
-        let (indices, chars): (Vec<_>, Vec<_>) = source.char_indices().unzip();
-
         Self {
-            path,
-            source,
-            indices,
-            chars,
+            path: "<input>".into(),
+            source: s.as_ref().to_owned(),
             ..Default::default()
         }
     }
 
     pub(crate) fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let mut source = fs::read_to_string(&path)?;
-        const BOM: &str = "\u{feff}";
-        if source.starts_with(BOM) {
-            source = source.split_off(BOM.len());
+        if source.starts_with('\u{feff}') {
+            source.remove(0);
         }
-
-        let path = path.as_ref().into();
-        let (indices, chars): (Vec<_>, Vec<_>) = source.char_indices().unzip();
-
         Ok(Self {
-            path,
+            path: path.as_ref().into(),
             source,
-            indices,
-            chars,
             ..Default::default()
         })
     }
@@ -67,26 +60,42 @@ impl Scanner {
         self.pos
     }
 
-    pub(crate) fn byte_offset(&self, pos: usize) -> usize {
-        self.indices.get(pos).copied().unwrap_or(self.source.len())
+    pub(crate) fn byte_position(&self) -> usize {
+        self.byte_pos
     }
 
-    pub(crate) fn preback(&self) -> (usize, bool) {
-        (self.pos, self.semicolon)
+    fn remaining(&self) -> &str {
+        &self.source[self.byte_pos..]
     }
 
-    pub(crate) fn goback(&mut self, pre: (usize, bool)) {
-        self.pos = pre.0;
-        self.semicolon = pre.1
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            pos: self.pos,
+            byte_pos: self.byte_pos,
+            semicolon: self.semicolon,
+            lines: self.lines.len(),
+        }
+    }
+
+    pub(crate) fn restore(&mut self, saved: Checkpoint) {
+        self.pos = saved.pos;
+        self.byte_pos = saved.byte_pos;
+        self.semicolon = saved.semicolon;
+        self.lines.truncate(saved.lines);
     }
 
     pub(crate) fn line_info(&self, pos: usize) -> (usize, usize) {
+        if let Some(&start) = self.lines.last() {
+            if pos >= start {
+                return (self.lines.len() + 1, pos - start);
+            }
+        }
         match self.lines.binary_search(&pos) {
-            Ok(index) => (index + 1, 0),
+            Ok(index) => (index + 2, 0),
             Err(0) => (1, pos),
             Err(index) => {
                 let start_at = self.lines[index - 1];
-                (index, pos - start_at)
+                (index + 1, pos - start_at)
             }
         }
     }
@@ -99,6 +108,7 @@ impl Scanner {
         self.error_at(self.pos, reason)
     }
 
+    #[cold]
     fn error_at<S: AsRef<str>>(&self, pos: usize, reason: S) -> anyhow::Error {
         Error::Else {
             path: self.path(),
@@ -108,18 +118,8 @@ impl Scanner {
         .into()
     }
 
-    fn next_char(&mut self, skp: usize) -> Option<char> {
-        self.chars.get(self.pos + skp).copied()
-    }
-
-    fn next_nstr(&self, n: usize) -> &str {
-        let start = self.indices[self.pos];
-        let end = self.byte_offset(self.pos + n);
-        &self.source[start..end]
-    }
-
     #[rustfmt::skip]
-    fn try_insert_semicolon(&mut self, tok: &Token) -> bool {
+    fn try_insert_semicolon(tok: &Token) -> bool {
         matches!(
             tok,
             | &Token::Literal(..)
@@ -135,9 +135,8 @@ impl Scanner {
         )
     }
 
-    fn line_ended(&mut self) -> bool {
-        let mut chars = self.chars[self.pos..].iter().peekable();
-
+    fn line_ended(&self) -> bool {
+        let mut chars = self.remaining().chars().peekable();
         loop {
             match chars.next() {
                 None | Some('\n') => return true,
@@ -147,7 +146,7 @@ impl Scanner {
                     Some('*') => loop {
                         match chars.next() {
                             None | Some('\n') => return true,
-                            Some('*') if chars.next_if_eq(&&'/').is_some() => break,
+                            Some('*') if chars.next_if_eq(&'/').is_some() => break,
                             _ => continue,
                         }
                     },
@@ -158,44 +157,55 @@ impl Scanner {
         }
     }
 
-    pub(crate) fn skip_whitespace(&mut self) -> usize {
-        let mut skipped = 0;
-        while let Some(ch) = self.next_char(0) {
-            if ch.is_whitespace() {
-                if ch == '\n' {
-                    self.add_line(self.pos + 1);
-                }
-
-                skipped += 1;
-                self.pos += 1;
-                continue;
+    fn skip_whitespace(&mut self) {
+        while let Some(ch) = self.remaining().chars().next() {
+            if !ch.is_whitespace() {
+                break;
             }
-
-            break;
+            self.byte_pos += ch.len_utf8();
+            self.pos += 1;
+            if ch == '\n' {
+                self.add_line(self.pos);
+            }
         }
-        skipped
     }
 
     pub(crate) fn next_token(&mut self) -> Result<Option<(usize, Token)>> {
         if self.semicolon && self.line_ended() {
-            let pos = self.pos;
-            let tok = Token::Operator(Operator::SemiColon);
             self.semicolon = false;
-            return Ok(Some((pos, tok)));
+            return Ok(Some((self.pos, Token::Operator(Operator::SemiColon))));
         }
 
-        self.semicolon = false;
         self.skip_whitespace();
-        if self.pos >= self.chars.len() {
+        if self.byte_pos == self.source.len() {
             return Ok(None);
         }
 
-        let current = self.pos;
-        let (tok, char_count) = self.scan_token()?;
-        self.add_token_cross_line(&tok);
-        self.pos += char_count;
-        self.semicolon = self.try_insert_semicolon(&tok);
-        Ok(Some((current, tok)))
+        let start = self.pos;
+        let (tok, bytes) = self.scan_token()?;
+        self.byte_pos += bytes;
+        match &tok {
+            Token::Comment(text) if text.starts_with("/*") => self.advance_multiline(text),
+            Token::Literal(LitKind::String, text) if text.starts_with('`') => {
+                self.advance_multiline(text);
+            }
+            Token::Comment(text)
+            | Token::Literal(LitKind::Ident | LitKind::String | LitKind::Char, text) => {
+                self.pos += text.chars().count();
+            }
+            _ => self.pos += bytes,
+        }
+        self.semicolon = Self::try_insert_semicolon(&tok);
+        Ok(Some((start, tok)))
+    }
+
+    fn advance_multiline(&mut self, text: &str) {
+        for line in text.split_inclusive('\n') {
+            self.pos += line.chars().count();
+            if line.ends_with('\n') {
+                self.add_line(self.pos);
+            }
+        }
     }
 
     pub(crate) fn tokenize(mut self) -> Result<Vec<LexicalToken>> {
@@ -209,394 +219,231 @@ impl Scanner {
         Ok(tokens)
     }
 
-    fn add_token_cross_line(&mut self, tok: &Token) {
-        match tok {
-            Token::Comment(text) | Token::Literal(.., text) => {
-                for (index, ch) in text.chars().enumerate() {
-                    if ch == '\n' {
-                        self.add_line(self.pos + index + 1)
-                    }
-                }
+    /// Scan one token and return its length in bytes.
+    fn scan_token(&self) -> Result<(Token, usize)> {
+        let source = self.remaining();
+        let bytes = source.as_bytes();
+        let first = source.chars().next().unwrap();
+        let (kind, len) = match first {
+            '0'..='9' => return self.scan_lit_number(),
+            '.' if matches!(bytes.get(1), Some(b'0'..=b'9')) => return self.scan_lit_number(),
+            '\'' => (LitKind::Char, self.scan_lit_rune()?),
+            '"' | '`' => (LitKind::String, self.scan_lit_string()?),
+            '/' if source.starts_with("//") => {
+                let len = memchr::memchr(b'\n', bytes).unwrap_or(bytes.len());
+                return Ok((Token::Comment(source[..len].to_owned()), len));
             }
-            _ => {}
-        }
-    }
-
-    /// return next Token
-    pub(crate) fn scan_token(&mut self) -> Result<(Token, usize)> {
-        if let Ok(op) = Operator::from_str(self.next_nstr(3)) {
-            let char_count = op.to_str().len();
-            return Ok((op.into(), char_count));
-        }
-
-        if let Some(tok_cnt) = match self.next_nstr(2) {
-            "//" => {
-                let comment = self.scan_line_comment();
-                let char_count = comment.len();
-                Some((Token::Comment(comment.iter().collect()), char_count))
-            }
-            "/*" => {
-                let comment = self.scan_general_comment()?;
-                let char_count = comment.len();
-                Some((Token::Comment(comment.iter().collect()), char_count))
-            }
-            two => Operator::from_str(two).ok().map(|op| {
-                let char_count = op.to_str().len();
-                (op.into(), char_count)
-            }),
-        } {
-            return Ok(tok_cnt);
-        }
-
-        // caller make sure here is at least one character
-        let next0_char = self.next_char(0).unwrap();
-        let next1_is_digits = matches!(self.next_char(1), Some('0'..='9'));
-        let next0_char_op = Operator::from_str(&next0_char.to_string()).ok();
-
-        Ok(match next0_char {
-            c if is_decimal_digit(c) => self.scan_lit_number()?,
-            '.' if next1_is_digits => self.scan_lit_number()?,
-            '\'' => {
-                let runes = self.scan_lit_rune()?;
-                let char_count = runes.len();
-                let runes = runes.iter().collect();
-
-                (Token::Literal(LitKind::Char, runes), char_count)
-            }
-            '"' | '`' => {
-                let litstr = self.scan_lit_string()?;
-                let char_count = litstr.len();
-                let litstr = litstr.iter().collect();
-                (Token::Literal(LitKind::String, litstr), char_count)
+            '/' if source.starts_with("/*") => {
+                let len = self.scan_general_comment()?;
+                return Ok((Token::Comment(source[..len].to_owned()), len));
             }
             ch if is_letter(ch) => {
-                let identifier = self.scan_identifier();
-                let char_count = identifier.len();
-                let identifier = identifier.iter().collect::<String>();
-                let tok = match Keyword::from_str(identifier.as_str()) {
-                    Ok(word) => Token::Keyword(word),
-                    _ => Token::Literal(LitKind::Ident, identifier),
+                let mut len = ch.len_utf8();
+                for c in source[len..].chars() {
+                    if !is_letter(c) && !is_unicode_digit(c) {
+                        break;
+                    }
+                    len += c.len_utf8();
+                }
+                if let Ok(word) = Keyword::from_str(&source[..len]) {
+                    return Ok((Token::Keyword(word), len));
+                }
+                (LitKind::Ident, len)
+            }
+            _ => {
+                // Only operators made of ASCII bytes can match. A candidate
+                // ending in the middle of a UTF-8 character is skipped.
+                let max = match first {
+                    '<' | '>' | '&' | '.' => 3,
+                    '+' | '-' | '*' | '/' | '%' | '|' | '^' | '=' | '!' | ':' => 2,
+                    _ => 1,
                 };
-
-                (tok, char_count)
+                for n in (1..=max).rev() {
+                    if let Some(s) = source.get(..n) {
+                        if let Ok(op) = Operator::from_str(s) {
+                            return Ok((op.into(), n));
+                        }
+                    }
+                }
+                return Err(self.error(format!("unresolved character {first:?}")));
             }
-            other => match next0_char_op {
-                Some(op) => (op.into(), op.to_str().len()),
-                _ => return Err(self.error(format!("unresolved character {other:?}"))),
-            },
-        })
+        };
+        Ok((Token::Literal(kind, source[..len].to_owned()), len))
     }
 
-    /// Scan line comment from `//` to `\n`
-    fn scan_line_comment(&mut self) -> &[char] {
-        let start = self.pos;
-        let mut end = start;
-        while let Some(ch) = self.chars.get(end) {
-            if ch == &'\n' {
-                break;
-            }
-            end += 1;
-        }
-
-        &self.chars[start..end]
+    fn scan_general_comment(&self) -> Result<usize> {
+        self.remaining()[2..]
+            .find("*/")
+            .map(|i| i + 4)
+            .ok_or_else(|| self.error("comment no termination '*/'"))
     }
 
-    /// Scan general comment from `/*` to `*/`
-    fn scan_general_comment(&mut self) -> Result<&[char]> {
-        let chars = &self.chars;
-        assert_eq!(chars[self.pos], '/');
-        assert_eq!(chars[self.pos + 1], '*');
-
-        let start = self.pos;
-        let mut end = start + 2;
-        let mut happy_endding = false;
-        while end < chars.len() - 1 && !happy_endding {
-            happy_endding = chars[end] == '*' && chars[end + 1] == '/';
-            end += 1;
+    // Validate an escape without decoding or copying its source spelling.
+    fn scan_escape(&self, source: &str, quote: char) -> Result<usize> {
+        let mut chars = source[1..].chars();
+        let next = chars
+            .next()
+            .ok_or_else(|| self.error("literal not terminated"))?;
+        let (radix, count, mut value) = match next {
+            'x' => (16, 2, 0),
+            'u' => (16, 4, 0),
+            'U' => (16, 8, 0),
+            '0'..='7' => (8, 2, next as u32 - '0' as u32),
+            ch if is_escaped_char(ch, quote) => return Ok(2),
+            _ => return Err(self.error("unknown escape sequence")),
+        };
+        for _ in 0..count {
+            let ch = chars
+                .next()
+                .ok_or_else(|| self.error("literal not terminated"))?;
+            let digit = ch
+                .to_digit(radix)
+                .ok_or_else(|| self.error("illegal rune literal"))?;
+            value = value * radix + digit;
         }
-
-        if happy_endding {
-            let end = (end + 1).min(chars.len());
-            return Ok(&self.chars[start..end]);
-        }
-
-        Err(self.error("comment no termination '*/'"))
-    }
-
-    /// scan an identifier
-    /// caller must ensure that the first character is a unicode letter
-    /// caller should check if identify is a keyword
-    fn scan_identifier(&mut self) -> &[char] {
-        let start = self.pos;
-        let mut end = start;
-        while let Some(&ch) = self.chars.get(end) {
-            if !is_letter(ch) && !is_unicode_digit(ch) {
-                break;
-            }
-            end += 1;
-        }
-
-        &self.chars[start..end]
-    }
-
-    fn scan_rune(&mut self, start_at: usize, quote: char) -> Result<Vec<char>> {
-        let mut chars = self.chars[start_at..].iter().copied();
-        let (next1, next2) = (chars.next(), chars.next());
-
-        // must match a valid character
-        let must_be = |ch: Option<char>, valid: fn(char) -> bool| match ch {
-            Some(ch) if valid(ch) => Ok(ch),
-            Some(_) => Err(self.error("illegal rune literal")),
-            None => Err(self.error("literal not terminated")),
-        };
-
-        // take exactly N valid character
-        let mut match_n = |n, valid| {
-            (0..)
-                .take(n)
-                .map(|_| must_be(chars.next(), valid))
-                .collect::<Result<Vec<char>>>()
-        };
-
-        // return normal character and error directly
-        let es_sequence = match next1 {
-            Some('\\') => match next2 {
-                Some('x') => match_n(2, is_hex_digit)?,
-                Some('u') => match_n(4, is_hex_digit)?,
-                Some('U') => match_n(8, is_hex_digit)?,
-                Some(ch) if is_octal_digit(ch) => match_n(2, is_octal_digit)?,
-                Some(ch) if is_escaped_char(ch, quote) => return Ok(vec!['\\', ch]),
-                Some(_) => return Err(self.error("unknown escape sequence")),
-                None => return Err(self.error("literal not terminated")),
-            },
-            Some(ch) if is_unicode_char(ch) => return Ok(vec![ch]),
-            None => return Err(self.error_at(self.pos, "literal not terminated")),
-            Some(_) => return Err(self.error_at(self.pos, "unexpected character")),
-        };
-
-        let es_sequence = [vec![next1.unwrap(), next2.unwrap()], es_sequence].concat();
-        let (radix, sequence) = match es_sequence.get(1).unwrap() {
-            'x' | 'u' | 'U' => (16, &es_sequence[2..]),
-            _ => (8, &es_sequence[1..]), // here must be octal_digit
-        };
-        let value = u32::from_str_radix(&String::from_iter(sequence), radix)
-            .expect("here must be a valid u32");
         if radix == 8 && value > u8::MAX.into() {
             return Err(self.error("octal escape value exceeds 255"));
         }
         char::from_u32(value).ok_or_else(|| self.error("invalid Unicode code point"))?;
-
-        Ok(es_sequence)
+        Ok(2 + count)
     }
 
-    fn scan_lit_rune(&mut self) -> Result<Vec<char>> {
-        let chars = &self.chars;
-        assert_eq!(&chars[self.pos], &'\'');
-
-        let mut rune = self.scan_rune(self.pos + 1, '\'')?;
-        match self.chars.get(self.pos + 1 + rune.len()) {
-            Some('\'') => {
-                let mut res = vec!['\''];
-                res.append(&mut rune);
-                res.push('\'');
-                Ok(res)
-            }
-            Some(_) => Err(self.error_at(self.pos, "rune literal expect termination")),
-            None => Err(self.error_at(self.pos, "rune literal not termination")),
+    fn scan_lit_rune(&self) -> Result<usize> {
+        let source = self.remaining();
+        let len = match source[1..].chars().next() {
+            Some('\\') => self.scan_escape(&source[1..], '\'')?,
+            Some('\n') => return Err(self.error("unexpected character")),
+            Some(ch) => ch.len_utf8(),
+            None => return Err(self.error("literal not terminated")),
+        };
+        match source.as_bytes().get(1 + len) {
+            Some(b'\'') => Ok(len + 2),
+            Some(_) => Err(self.error("rune literal expect termination")),
+            None => Err(self.error("rune literal not termination")),
         }
     }
 
-    fn scan_lit_string(&mut self) -> Result<Vec<char>> {
-        let mut result = vec![];
-        let quote = self.chars[self.pos];
-        result.push(quote);
-
-        if quote == '`' {
-            let chars = self.chars[self.pos + 1..].iter();
-            for &ch in chars {
-                result.push(ch);
-                if ch == quote {
-                    break;
-                }
+    fn scan_lit_string(&self) -> Result<usize> {
+        let source = self.remaining();
+        let bytes = source.as_bytes();
+        if bytes[0] == b'`' {
+            if let Some(i) = memchr::memchr(b'`', &bytes[1..]) {
+                return Ok(i + 2);
             }
         } else {
-            let end = self.chars.len();
-            let mut pos = self.pos + 1;
-            while pos < end {
-                let mut rune = self.scan_rune(pos, quote)?;
-                pos += rune.len();
-                let quit = rune.len() == 1 && rune[0] == quote;
-                result.append(&mut rune);
-                if quit {
-                    break;
+            let mut pos = 1;
+            while let Some(i) = memchr::memchr3(b'"', b'\\', b'\n', &bytes[pos..]) {
+                pos += i;
+                match bytes[pos] {
+                    b'"' => return Ok(pos + 1),
+                    b'\\' => pos += self.scan_escape(&source[pos..], '"')?,
+                    _ => return Err(self.error("unexpected character")),
                 }
             }
         }
 
-        if result.len() >= 2 && result.last() == Some(&quote) {
-            return Ok(result);
-        }
-
-        let offset = self.pos + result.len();
-        Err(self.error_at(offset, "string literal not terminated"))
+        Err(self.error_at(
+            self.pos + source.chars().count(),
+            "string literal not terminated",
+        ))
     }
 
-    fn scan_digits(&mut self, skp: usize, mut result: String, valid: fn(char) -> bool) -> String {
-        let mut underline = true;
-        for &ch in &self.chars[self.pos + skp..] {
-            if (ch == '_' && !underline) || (ch != '_' && !valid(ch)) {
-                break;
-            }
-            result.push(ch);
-            underline = ch != '_';
-        }
-
-        result
-    }
-
-    fn scan_digits2(&mut self, skp: usize, result: &mut String, valid: fn(char) -> bool) {
-        let mut underline = true;
-        for &ch in &self.chars[self.pos + skp..] {
-            if (ch == '_' && !underline) || (ch != '_' && !valid(ch)) {
-                break;
-            }
-            result.push(ch);
-            underline = ch != '_';
-        }
-    }
-
-    fn scan_lit_number(&mut self) -> Result<(Token, usize)> {
-        // integer part
-        let (radix, prefix_len, mut numlit) = match self.next_char(0) {
-            Some('.') | None => (10, 0, String::new()),
-            Some(_) => {
-                let next2 = String::from(self.next_nstr(2));
-                match next2.as_str() {
-                    "0b" | "0B" => (2, 2, self.scan_digits(2, next2, is_binary_digit)),
-                    "0o" | "0O" => (8, 2, self.scan_digits(2, next2, is_octal_digit)),
-                    "0x" | "0X" => (16, 2, self.scan_digits(2, next2, is_hex_digit)),
-                    _ => (10, 0, self.scan_digits(0, String::new(), is_decimal_digit)),
-                }
-            }
+    fn scan_lit_number(&self) -> Result<(Token, usize)> {
+        let source = self.remaining();
+        let bytes = source.as_bytes();
+        let radix = match bytes {
+            [b'0', b'b' | b'B', ..] => 2,
+            [b'0', b'o' | b'O', ..] => 8,
+            [b'0', b'x' | b'X', ..] => 16,
+            _ => 10,
         };
-
-        if numlit.ends_with('_') {
-            return Err(self.error_at(
-                self.pos + numlit.len(),
-                "'_' must separate successive digits",
-            ));
+        let prefix = if radix == 10 { 0 } else { 2 };
+        let int_end = scan_digits(bytes, prefix, radix);
+        let underscore_error = "'_' must separate successive digits";
+        if bytes[..int_end].ends_with(b"_") {
+            return Err(self.error_at(self.pos + int_end, underscore_error));
         }
 
-        let fac_start = numlit.len();
-        if let Some('.') = self.next_char(fac_start) {
-            numlit.push('.');
-            match radix {
-                2 | 8 => return Err(self.error_at(self.pos + fac_start, "invalid radix point")),
-                16 => self.scan_digits2(fac_start + 1, &mut numlit, is_hex_digit),
-                _ => self.scan_digits2(fac_start + 1, &mut numlit, is_decimal_digit),
-            };
-        }
-
-        let fac_part = &numlit[fac_start..];
-        if fac_part.starts_with("._") || (fac_part.ends_with('_')) {
-            return Err(self.error_at(self.pos + fac_start, "'_' must separate successive digits"));
-        }
-
-        let valid_digit = match radix {
-            2 => is_binary_digit,
-            8 => is_octal_digit,
-            16 => is_hex_digit,
-            _ => is_decimal_digit,
-        };
-        if prefix_len != 0 && !numlit[prefix_len..].chars().any(valid_digit) {
-            return Err(self.error_at(self.pos + numlit.len(), "mantissa has no digits"));
-        }
-        if matches!(radix, 2 | 8)
-            && matches!(self.next_char(numlit.len()), Some(ch) if is_decimal_digit(ch))
-        {
-            return Err(self.error_at(self.pos + numlit.len(), "invalid digit for numeric base"));
-        }
-
-        let skipped = numlit.len();
-        let int_part = &numlit[..fac_start];
-        let invalid_legacy_octal = prefix_len == 0
-            && int_part.len() > 1
-            && int_part.starts_with('0')
-            && int_part.chars().any(|ch| matches!(ch, '8' | '9'));
-        let next1 = self.next_char(fac_start);
-        if numlit.is_empty() {
-            return Err(self.error_at(self.pos + skipped, "invalid radix point"));
-        } else if radix != 10 && matches!(next1, Some('e' | 'E')) {
-            return Err(self.error_at(self.pos + skipped, "E exponent requires decimal mantissa"));
-        } else if radix != 16 && matches!(next1, Some('p' | 'P')) {
-            return Err(self.error_at(
-                self.pos + skipped,
-                "P exponent requires hexadecimal mantissa",
-            ));
-        };
-
-        let exp_start = numlit.len();
-        if let Some(exp @ ('e' | 'E' | 'p' | 'P')) = self.next_char(skipped) {
-            numlit.push(exp);
-            if let Some(signed @ ('+' | '-')) = self.next_char(skipped + 1) {
-                numlit.push(signed);
+        let mut end = int_end;
+        let fraction = bytes.get(end) == Some(&b'.');
+        if fraction {
+            if matches!(radix, 2 | 8) {
+                return Err(self.error_at(self.pos + end, "invalid radix point"));
             }
-
-            self.scan_digits2(numlit.len(), &mut numlit, is_decimal_digit)
+            end = scan_digits(bytes, end + 1, radix);
+            if bytes[int_end..end].starts_with(b"._") || bytes[..end].ends_with(b"_") {
+                return Err(self.error_at(self.pos + int_end, underscore_error));
+            }
+        }
+        if prefix != 0 && end == prefix + usize::from(fraction) {
+            return Err(self.error_at(self.pos + end, "mantissa has no digits"));
+        }
+        if matches!(radix, 2 | 8) && matches!(bytes.get(end), Some(b'0'..=b'9')) {
+            return Err(self.error_at(self.pos + end, "invalid digit for numeric base"));
         }
 
-        let exp_part = &numlit[exp_start..];
-        let fac_part = &numlit[fac_start..];
-        if !exp_part.is_empty() && !exp_part.chars().skip(1).any(is_decimal_digit) {
-            return Err(self.error_at(self.pos + numlit.len(), "exponent has no digits"));
-        }
-        if radix == 16 && !fac_part.is_empty() && exp_part.is_empty() {
-            return Err(self.error_at(
-                self.pos + skipped + exp_part.len(),
-                "mantissa has no digits",
-            ));
-        }
-
-        if exp_part
-            .as_bytes()
-            .iter()
-            .skip(1) // skip e|E|p|P
-            .find(|&&ch| ch != b'+' && ch != b'-')
-            == Some(&b'_')
-            || exp_part.ends_with('_')
-        {
-            return Err(self.error_at(
-                self.pos + skipped + exp_part.len(),
-                "'_' must separate successive digits",
-            ));
-        }
-
-        let char_count = numlit.len();
-        let is_imaginary = self.next_char(char_count) == Some('i');
-        let is_float = numlit.contains('.') || !exp_part.is_empty();
-        if invalid_legacy_octal && !is_imaginary && !is_float {
-            return Err(self.error_at(self.pos + char_count, "invalid digit in octal literal"));
+        let exponent = match bytes.get(end) {
+            Some(b'e' | b'E') if radix != 10 => {
+                return Err(self.error_at(self.pos + end, "E exponent requires decimal mantissa"));
+            }
+            Some(b'p' | b'P') if radix != 16 => {
+                return Err(
+                    self.error_at(self.pos + end, "P exponent requires hexadecimal mantissa")
+                );
+            }
+            Some(b'e' | b'E' | b'p' | b'P') => true,
+            _ => false,
+        };
+        if exponent {
+            end += 1;
+            if matches!(bytes.get(end), Some(b'+' | b'-')) {
+                end += 1;
+            }
+            let start = end;
+            end = scan_digits(bytes, start, 10);
+            let digits = &bytes[start..end];
+            if digits.is_empty() || digits == b"_" {
+                return Err(self.error_at(self.pos + end, "exponent has no digits"));
+            }
+            if digits.starts_with(b"_") || digits.ends_with(b"_") {
+                return Err(self.error_at(self.pos + end, underscore_error));
+            }
+        } else if radix == 16 && fraction {
+            return Err(self.error_at(self.pos + end, "mantissa has no digits"));
         }
 
-        if is_imaginary {
-            Ok((Token::Literal(LitKind::Imag, numlit + "i"), char_count + 1))
-        } else if is_float {
-            Ok((Token::Literal(LitKind::Float, numlit), char_count))
+        let kind = if bytes.get(end) == Some(&b'i') {
+            end += 1;
+            LitKind::Imag
+        } else if fraction || exponent {
+            LitKind::Float
         } else {
-            Ok((Token::Literal(LitKind::Integer, numlit), char_count))
-        }
+            if radix == 10
+                && bytes[0] == b'0'
+                && bytes[..end].iter().any(|b| matches!(b, b'8' | b'9'))
+            {
+                return Err(self.error_at(self.pos + end, "invalid digit in octal literal"));
+            }
+            LitKind::Integer
+        };
+        Ok((Token::Literal(kind, source[..end].to_owned()), end))
     }
 }
 
-/// here are some difference from the golang specification of [Characters](https://golang.org/ref/spec#Characters)
-/// go's `unicode_char` is an arbitrary Unicode code point except newline
-/// but rust's char is a [unicode scalar value](https://www.unicode.org/glossary/#unicode_scalar_value)
-fn is_unicode_char(c: char) -> bool {
-    !is_newline(c)
-}
-
-fn is_newline(c: char) -> bool {
-    c == '\u{000A}'
+fn scan_digits(bytes: &[u8], mut end: usize, radix: u32) -> usize {
+    let mut underscore = false;
+    while let Some(&b) = bytes.get(end) {
+        if b == b'_' {
+            if underscore {
+                break;
+            }
+        } else if !(b as char).is_digit(radix) {
+            break;
+        }
+        underscore = b == b'_';
+        end += 1;
+    }
+    end
 }
 
 fn is_unicode_letter(c: char) -> bool {
@@ -619,22 +466,6 @@ fn is_letter(c: char) -> bool {
     c == '_' || is_unicode_letter(c)
 }
 
-fn is_binary_digit(c: char) -> bool {
-    matches!(c, '0'..='1')
-}
-
-fn is_octal_digit(c: char) -> bool {
-    matches!(c, '0'..='7')
-}
-
-fn is_decimal_digit(c: char) -> bool {
-    c.is_ascii_digit()
-}
-
-fn is_hex_digit(c: char) -> bool {
-    c.is_ascii_hexdigit()
-}
-
 fn is_escaped_char(c: char, quote: char) -> bool {
     ['a', 'b', 'f', 'n', 'r', 't', 'v', '\\'].contains(&c) || c == quote
 }
@@ -654,6 +485,33 @@ mod tests {
             tokens.push(token);
         }
         tokens
+    }
+
+    #[test]
+    fn restore_replays_semicolon_and_multiline_comment() {
+        let source = "\n名 /*文\r\n*/ 末";
+        let mut scanner = Scanner::from(source);
+        let next = |s: &mut Scanner| s.next_token().unwrap().unwrap();
+        assert_eq!(
+            next(&mut scanner),
+            (1, Token::Literal(LitKind::Ident, "名".into()))
+        );
+        let saved = scanner.checkpoint();
+        while scanner.next_token().unwrap().is_some() {}
+
+        scanner.restore(saved);
+        assert_eq!((scanner.position(), scanner.byte_position()), (2, 4));
+        assert_eq!(
+            next(&mut scanner),
+            (2, Token::Operator(Operator::SemiColon))
+        );
+        assert_eq!(next(&mut scanner), (3, Token::Comment("/*文\r\n*/".into())));
+        assert_eq!(
+            next(&mut scanner),
+            (11, Token::Literal(LitKind::Ident, "末".into()))
+        );
+        assert_eq!(scanner.byte_position(), source.len());
+        assert_eq!(scanner.lines, [1, 8]);
     }
 
     #[test]
@@ -921,21 +779,20 @@ mod tests {
 
     #[test]
     fn scan_lookahead_preserves_utf8_boundaries() {
-        assert_eq!(Scanner::from("a本").next_nstr(3), "a本");
-        assert_eq!(Scanner::from("本a").next_nstr(2), "本a");
-        assert_eq!(Scanner::from("本ab").next_nstr(2), "本a");
-        assert_eq!(Scanner::from(">>=本").next_nstr(3), ">>=");
-
-        for source in ["a本", "本+", "本==字", "a本+"] {
-            let mut scanner = Scanner::from(source);
-            while scanner.next_token().unwrap().is_some() {}
+        for op in ["+", "==", ">>=", "&^=", "...", "<-", "/", "."] {
+            let tokens = scan_tokens(&format!("a本{op}字"));
+            assert_eq!(tokens[1], (2, Token::Operator(op.parse().unwrap())));
+            assert_eq!(
+                tokens[2],
+                (2 + op.len(), Token::Literal(LitKind::Ident, "字".into()))
+            );
         }
     }
 
     #[test]
     fn scan_lit_number() {
         let numeric = |s: &str| {
-            let mut sc = Scanner::from(s);
+            let sc = Scanner::from(s);
             let (n, size) = sc.scan_lit_number()?;
             if size != s.len() {
                 return Err(sc.error("scan not finished"));
@@ -969,6 +826,9 @@ mod tests {
         assert!(numeric("72.40").is_ok());
         assert!(numeric("1.e+0").is_ok());
         assert!(numeric("072.40").is_ok());
+        // A leading zero does not make a float an invalid legacy octal.
+        assert!(numeric("08.5").is_ok());
+        assert!(numeric("08e1").is_ok());
         assert!(numeric("2.71828").is_ok());
         assert!(numeric(".12345E+5").is_ok());
         assert!(numeric("0.15e+0_2").is_ok());
@@ -982,7 +842,11 @@ mod tests {
         assert!(numeric("0X_1FFFP-16").is_ok());
         assert!(numeric("0x1p1_0").is_ok());
 
-        assert!(numeric("1p-2").is_err());
+        // A decimal mantissa followed by p/P must fail even when the
+        // exponent could otherwise be read as a separate identifier.
+        for source in ["1p-2", "1.5p3", ".5p3", ".5p", "1.5P3"] {
+            assert!(Scanner::from(source).tokenize().is_err(), "{source}");
+        }
         assert!(numeric("1_.5").is_err());
         assert!(numeric("1._5").is_err());
         assert!(numeric("0x.p1").is_err());
@@ -1018,6 +882,7 @@ mod tests {
         assert!(numeric("1E6i").is_ok());
         assert!(numeric(".25i").is_ok());
         assert!(numeric("0123i").is_ok());
+        assert!(numeric("08i").is_ok());
         assert!(numeric("0o123i").is_ok());
         assert!(numeric("0xabci").is_ok());
         assert!(numeric("1.e+0i").is_ok());
@@ -1106,6 +971,8 @@ mod tests {
         assert!(rune(r#"'\U00110000'"#).is_err());
         assert!(rune("'\n'").is_err());
         assert!(rune("'a").is_err());
+        assert!(rune("'\\").is_err());
+        assert!(rune("'\\x4").is_err());
     }
 
     #[test]
@@ -1138,7 +1005,10 @@ mod tests {
         assert!(lit_str(r#""\k""#).is_err());
         assert!(lit_str("\"line\nbreak\"").is_err());
         assert!(lit_str("\"abc").is_err());
+        assert!(lit_str(r#""ends in an escaped quote\""#).is_err());
         assert!(lit_str("`abc").is_err());
+        assert!(lit_str("\"abc\\").is_err());
+        assert!(lit_str("\"\\x4").is_err());
     }
 
     #[test]
@@ -1196,13 +1066,15 @@ mod tests {
 
     #[test]
     fn get_line_info() {
-        let scanner = Scanner {
-            lines: vec![10, 20, 30],
-            ..Default::default()
-        };
+        let mut scanner = Scanner::from("a\n你好\n\nb");
+        while scanner.next_token().unwrap().is_some() {}
 
-        assert_eq!(scanner.line_info(5), (1, 5));
-        assert_eq!(scanner.line_info(20), (2, 0));
-        assert_eq!(scanner.line_info(50), (3, 20));
+        assert_eq!(scanner.line_info(0), (1, 0));
+        assert_eq!(scanner.line_info(1), (1, 1));
+        assert_eq!(scanner.line_info(2), (2, 0));
+        assert_eq!(scanner.line_info(3), (2, 1));
+        assert_eq!(scanner.line_info(5), (3, 0));
+        assert_eq!(scanner.line_info(6), (4, 0));
+        assert_eq!(scanner.line_info(7), (4, 1));
     }
 }

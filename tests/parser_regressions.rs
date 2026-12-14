@@ -1,4 +1,4 @@
-use gosyn::ast::{Declaration, Expression};
+use gosyn::ast::{DeclStmt, Declaration, Expression, Statement, TypeSpec};
 use gosyn::{parse_source, Error};
 
 #[test]
@@ -131,8 +131,129 @@ fn preserves_nested_function_type_argument_ast() {
 }
 
 #[test]
+fn parses_array_and_slice_constraints_on_type_declarations() {
+    for (constraint, length) in [("[2]byte", Some("2")), ("[]byte", None)] {
+        let source = format!("package p\ntype A[T {constraint}] struct{{}}\n");
+        let file = parse_source(&source).unwrap();
+        let Declaration::Type(types) = &file.decl[0] else {
+            panic!("expected a type declaration");
+        };
+        let spec = &types.specs[0];
+        assert!(matches!(spec.typ, Expression::TypeStruct(_)));
+        let [param] = spec.params.list.as_slice() else {
+            panic!("expected one type parameter: {source}");
+        };
+        assert_eq!(param.name[0].name, "T");
+        let element = match (&param.typ, length) {
+            (Expression::TypeArray(array), Some(expected)) => {
+                let Expression::BasicLit(len) = array.len.as_ref() else {
+                    panic!("expected a literal array length");
+                };
+                assert_eq!(len.value, expected);
+                &array.typ
+            }
+            (Expression::TypeSlice(slice), None) => &slice.typ,
+            _ => panic!("unexpected constraint: {:?}", param.typ),
+        };
+        assert!(matches!(element.as_ref(), Expression::Ident(id) if id.name == "byte"));
+    }
+}
+
+fn byte_array_length(typ: &Expression) -> &Expression {
+    let Expression::TypeArray(array) = typ else {
+        panic!("expected an array constraint, got {typ:?}");
+    };
+    assert!(matches!(array.typ.as_ref(), Expression::Ident(id) if id.name == "byte"));
+    &array.len
+}
+
+#[test]
+fn parses_array_constraints_in_a_union() {
+    let source = "package p\ntype Pair[T, U [2]byte | [4]byte,] struct{ A T; B U }\n";
+    let file = parse_source(source).unwrap();
+    let Declaration::Type(types) = &file.decl[0] else {
+        panic!("expected a type declaration");
+    };
+    let [param] = types.specs[0].params.list.as_slice() else {
+        panic!("expected a single group of type parameters");
+    };
+    assert_eq!(param.name[0].name, "T");
+    assert_eq!(param.name[1].name, "U");
+    let Expression::Operation(union) = &param.typ else {
+        panic!("expected a union constraint");
+    };
+    assert_eq!(union.op, gosyn::token::Operator::Or);
+    let right = union.y.as_deref().expect("expected a right operand");
+    for (operand, expected) in [(union.x.as_ref(), "2"), (right, "4")] {
+        let Expression::BasicLit(len) = byte_array_length(operand) else {
+            panic!("expected a literal array length");
+        };
+        assert_eq!(len.value, expected);
+    }
+}
+
+#[test]
+fn parses_nested_array_constraints_with_sizeof() {
+    fn sizeof_body(spec: &TypeSpec) -> &[Statement] {
+        let [param] = spec.params.list.as_slice() else {
+            panic!("expected one type parameter");
+        };
+        let Expression::Call(call) = byte_array_length(&param.typ) else {
+            panic!("expected a call as the array length");
+        };
+        let Expression::Selector(selector) = call.func.as_ref() else {
+            panic!("expected unsafe.Sizeof");
+        };
+        assert!(matches!(selector.x.as_ref(), Expression::Ident(id) if id.name == "unsafe"));
+        assert_eq!(selector.sel.name, "Sizeof");
+        let [Expression::FuncLit(function)] = call.args.as_slice() else {
+            panic!("expected a function literal as the only argument");
+        };
+        &function.body.list
+    }
+
+    // Reduced from Go issue 49439.
+    let source = r#"package p
+import "unsafe"
+type Outer[T [unsafe.Sizeof(func() {
+    type Inner[U [unsafe.Sizeof(func() {})]byte] struct{}
+})]byte] struct{}
+"#;
+    let file = parse_source(source).unwrap();
+    let [Declaration::Type(outer)] = file.decl.as_slice() else {
+        panic!("expected a single top-level type declaration");
+    };
+    let [Statement::Declaration(DeclStmt::Type(inner))] = sizeof_body(&outer.specs[0]) else {
+        panic!("expected the inner type declaration inside the function literal");
+    };
+    assert_eq!(inner.specs[0].name.name, "Inner");
+    assert!(sizeof_body(&inner.specs[0]).is_empty());
+}
+
+#[test]
+fn rejects_malformed_array_constraints() {
+    for params in [
+        "T [2]",
+        "T []",
+        "T [...]byte",
+        "T [2,]byte",
+        "T [2]byte U any",
+    ] {
+        let source = format!("package p\ntype A[{params}] struct{{}}\n");
+        assert!(parse_source(&source).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn preserves_array_declarations_that_resemble_type_parameters() {
-    for length in ["P * C", "P(C)", "P * C | Q"] {
+    for length in [
+        "N",
+        "N + 1",
+        "len([...]byte{1, 2})",
+        "P * C",
+        "P(C)",
+        "P * C | Q",
+    ] {
         let source = format!("package p\ntype X[{length}] int\n");
         let file = parse_source(&source).unwrap();
         let Declaration::Type(types) = &file.decl[0] else {
@@ -194,11 +315,15 @@ fn qualified_type_position_starts_at_the_package_name() {
 
 #[test]
 fn preserves_error_locations_after_multiline_type_arguments() {
-    let source = "package p\nfunc f(Box[\n int,\n]) {\n @\n}\n";
-    let error = parse_source(source).unwrap_err();
-    let Error::Else { location, .. } = error.downcast_ref::<Error>().unwrap() else {
-        panic!("expected a scanner error: {error}");
-    };
+    for source in [
+        "package p\nfunc f(Box[\n int,\n]) {\n @\n}\n",
+        "package p\ntype G[\n /* 文\n字 */ T any] []T\n @\n",
+    ] {
+        let error = parse_source(source).unwrap_err();
+        let Error::Else { location, .. } = error.downcast_ref::<Error>().unwrap() else {
+            panic!("expected a scanner error: {error}");
+        };
 
-    assert_eq!(*location, (4, 1));
+        assert_eq!(*location, (5, 1), "{source}");
+    }
 }
