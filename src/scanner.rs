@@ -18,7 +18,7 @@ pub struct Scanner {
     pos: usize,      // Unicode scalar offset used by the AST
     byte_pos: usize, // UTF-8 offset used to slice the source
     semicolon: bool,
-    lines: Vec<usize>,
+    lines: Vec<usize>, // Line starts in character offsets, beginning with line 2
     source: String,
     path: PathBuf,
 }
@@ -87,15 +87,15 @@ impl Scanner {
     pub(crate) fn line_info(&self, pos: usize) -> (usize, usize) {
         if let Some(&start) = self.lines.last() {
             if pos >= start {
-                return (self.lines.len(), pos - start);
+                return (self.lines.len() + 1, pos - start);
             }
         }
         match self.lines.binary_search(&pos) {
-            Ok(index) => (index + 1, 0),
+            Ok(index) => (index + 2, 0),
             Err(0) => (1, pos),
             Err(index) => {
                 let start_at = self.lines[index - 1];
-                (index, pos - start_at)
+                (index + 1, pos - start_at)
             }
         }
     }
@@ -1066,13 +1066,15 @@ mod tests {
 
     #[test]
     fn get_line_info() {
-        let scanner = Scanner {
-            lines: vec![10, 20, 30],
-            ..Default::default()
-        };
+        let mut scanner = Scanner::from("a\n你好\n\nb");
+        while scanner.next_token().unwrap().is_some() {}
 
-        assert_eq!(scanner.line_info(5), (1, 5));
-        assert_eq!(scanner.line_info(20), (2, 0));
-        assert_eq!(scanner.line_info(50), (3, 20));
+        assert_eq!(scanner.line_info(0), (1, 0));
+        assert_eq!(scanner.line_info(1), (1, 1));
+        assert_eq!(scanner.line_info(2), (2, 0));
+        assert_eq!(scanner.line_info(3), (2, 1));
+        assert_eq!(scanner.line_info(5), (3, 0));
+        assert_eq!(scanner.line_info(6), (4, 0));
+        assert_eq!(scanner.line_info(7), (4, 1));
     }
 }

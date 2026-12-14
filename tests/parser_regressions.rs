@@ -324,6 +324,6 @@ fn preserves_error_locations_after_multiline_type_arguments() {
             panic!("expected a scanner error: {error}");
         };
 
-        assert_eq!(*location, (4, 1), "{source}");
+        assert_eq!(*location, (5, 1), "{source}");
     }
 }

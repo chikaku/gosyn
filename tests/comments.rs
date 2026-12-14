@@ -34,9 +34,15 @@ fn assigns_lead_comments_at_line_boundaries() {
         },
         Case {
             name: "line comment separated by a blank line",
-            source: "\n// detached\n\npackage p\n",
+            source: "// detached\n\npackage p\n",
             docs: &[],
             all: &["// detached"],
+        },
+        Case {
+            name: "blank line separates the first comment from package docs",
+            source: "// detached\n\n// package docs\npackage p\n",
+            docs: &["// package docs"],
+            all: &["// detached", "// package docs"],
         },
         Case {
             name: "multiline block comment before the package with CRLF",
