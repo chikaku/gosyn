@@ -2318,7 +2318,7 @@ fn is_type_elem(expr: &ast::Expression) -> bool {
 mod test {
     use crate::ast::{self, Declaration, Expression};
     use crate::parser::Parser;
-    use crate::token::{Keyword, Operator};
+    use crate::token::{Keyword, LitKind, Operator};
 
     use anyhow::{Ok, Result};
 
@@ -2724,9 +2724,20 @@ mod test {
         assert_eq!(types.list.len(), 4);
         assert!(types.list.iter().all(|field| field.name.is_empty()));
         assert_ident(&types.list[0].typ, "T");
-        assert!(matches!(types.list[1].typ, Expression::Selector(_)));
-        assert!(matches!(types.list[2].typ, Expression::Index(_)));
-        assert!(matches!(types.list[3].typ, Expression::TypeSlice(_)));
+        let Expression::Selector(selector) = &types.list[1].typ else {
+            panic!("expected pkg.U");
+        };
+        assert_ident(&selector.x, "pkg");
+        assert_eq!(selector.sel.name, "U");
+        let Expression::Index(index) = &types.list[2].typ else {
+            panic!("expected V[W]");
+        };
+        assert_ident(&index.left, "V");
+        assert_ident(&index.index, "W");
+        let Expression::TypeSlice(slice) = &types.list[3].typ else {
+            panic!("expected []X");
+        };
+        assert_ident(&slice.typ, "X");
         params("(S[T])")?;
         params("(bool)")?;
         params("(a bool)")?;
@@ -2752,8 +2763,14 @@ mod test {
         assert_eq!(named.list[0].name.len(), 2);
         assert_eq!(named.list[0].name[0].name, "a");
         assert_eq!(named.list[0].name[1].name, "b");
+        assert_ident(&named.list[0].typ, "int");
         assert_eq!(named.list[1].name[0].name, "z");
+        assert_ident(&named.list[1].typ, "float64");
         assert_eq!(named.list[2].name[0].name, "opt");
+        let Expression::Ellipsis(variadic) = &named.list[2].typ else {
+            panic!("expected opt ...T");
+        };
+        assert_ident(variadic.elt.as_deref().unwrap(), "T");
 
         let check = |s| {
             let mut ps = new_started_parser(s);
@@ -3500,6 +3517,13 @@ mod test {
         for (expr, name) in multi.left.iter().zip(["one", "two", "three"]) {
             assert_ident(expr, name);
         }
+        for (expr, value) in multi.right.iter().zip(["'一'", "'二'", "'三'"]) {
+            let Expression::BasicLit(lit) = expr else {
+                panic!("expected a rune literal, got {expr:?}");
+            };
+            assert_eq!(lit.kind, LitKind::Char);
+            assert_eq!(lit.value, value);
+        }
         assert!(parse_statement_complete("a, b++").is_err());
 
         for (source, expected) in [
@@ -3539,19 +3563,28 @@ mod test {
             }
         };
 
-        range_stmt("for range ch {};")?;
+        let rg = range_stmt("for range ch {};")?;
+        assert!(rg.key.is_none() && rg.value.is_none() && rg.op.is_none());
+        assert_ident(&rg.expr, "ch");
 
         let rg = range_stmt("for x := range ch {};")?;
-        assert!(rg.key.is_some());
+        assert_ident(rg.key.as_ref().unwrap(), "x");
         assert!(rg.value.is_none());
-        assert!(rg.op.is_some());
+        assert_eq!(rg.op, Some((6, Operator::Define)));
+        assert_ident(&rg.expr, "ch");
         assert!(rg.body.list.is_empty());
 
-        let rg = range_stmt("for _, v := range x {};")?;
-        assert!(rg.key.is_some());
-        assert!(rg.value.is_some());
-        assert!(rg.op.is_some());
-        assert!(rg.body.list.is_empty());
+        for (source, key, op) in [
+            ("for _, v := range xs {};", "_", Operator::Define),
+            ("for k, v = range xs {};", "k", Operator::Assign),
+        ] {
+            let rg = range_stmt(source)?;
+            assert_ident(rg.key.as_ref().unwrap(), key);
+            assert_ident(rg.value.as_ref().unwrap(), "v");
+            assert_eq!(rg.op, Some((9, op)), "{source}");
+            assert_ident(&rg.expr, "xs");
+            assert!(rg.body.list.is_empty());
+        }
 
         let for_stmt = |s| {
             let mut parser = new_started_parser(s);

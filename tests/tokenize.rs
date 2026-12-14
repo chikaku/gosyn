@@ -1,6 +1,7 @@
 use std::fmt::Write;
 
-use gosyn::token::Token;
+use gosyn::ast::{Declaration, Expression, Statement};
+use gosyn::token::{LitKind, Operator, Token, TokenKind};
 use gosyn::{parse_source_with_tokens, tokenize_source, LexicalToken};
 
 fn token_text(source: &str, token: &LexicalToken) -> String {
@@ -22,6 +23,39 @@ fn returns_scalar_ranges_and_filters_scanner_inserted_semicolons() {
 
     assert_eq!(text, ["package", "café", ";", "value", ":=", "1"]);
     assert_eq!((tokens[1].start, tokens[1].end), (8, 12));
+}
+
+#[test]
+fn newline_in_block_comment_ends_return_without_a_semicolon_span() {
+    let source = "package p\n\
+        func f() int { return /*文*/ g() }\n\
+        func h() { return /*文\r\n*/ g(); }";
+    let (file, spans) = parse_source_with_tokens(source).unwrap();
+    let [Declaration::Function(f), Declaration::Function(h)] = file.decl.as_slice() else {
+        panic!("expected two functions");
+    };
+    let [Statement::Return(inline)] = f.body.as_ref().unwrap().list.as_slice() else {
+        panic!("expected return g()");
+    };
+    assert!(matches!(inline.ret.as_slice(), [Expression::Call(_)]));
+    let [Statement::Return(bare), Statement::Expr(call)] = h.body.as_ref().unwrap().list.as_slice()
+    else {
+        panic!("expected a bare return followed by g()");
+    };
+    assert!(bare.ret.is_empty());
+    assert!(matches!(call.expr, Expression::Call(_)));
+
+    let comments_and_semicolons: Vec<_> = spans
+        .iter()
+        .filter(|span| {
+            matches!(
+                span.kind,
+                TokenKind::Comment | TokenKind::Operator(Operator::SemiColon)
+            )
+        })
+        .map(|span| &source[span.byte_start..span.byte_end])
+        .collect();
+    assert_eq!(comments_and_semicolons, ["/*文*/", "/*文\r\n*/", ";"]);
 }
 
 #[test]
@@ -61,20 +95,21 @@ fn token_spans_track_multibyte_text_through_eof() {
 #[test]
 fn literal_spans_preserve_spelling_and_both_offsets() {
     let literals = [
-        r#""日\n🙂\u65e5\x42\101\"""#,
-        "`文\n🙂`",
-        "'界'",
-        r"'\U0001F600'",
-        "0x1.fp+4i",
-        "0b101_001",
-        ".5e-2",
+        (r#""日\n🙂\u65e5\x42\101\"""#, LitKind::String),
+        ("`文\n🙂`", LitKind::String),
+        ("'界'", LitKind::Char),
+        (r"'\U0001F600'", LitKind::Char),
+        ("0x1.fp+4i", LitKind::Imag),
+        ("0b101_001", LitKind::Integer),
+        (".5e-2", LitKind::Float),
     ];
-    for literal in literals {
+    for (literal, kind) in literals {
         let source = format!("package café\n/* 文\n🙂 */ var 字 = {literal};");
         let (_, spans) = parse_source_with_tokens(&source).unwrap();
         let [.., value, semicolon] = spans.as_slice() else {
             panic!("expected a literal and semicolon");
         };
+        assert_eq!(value.kind, TokenKind::Literal(kind), "{literal}");
         assert_eq!(&source[value.byte_start..value.byte_end], literal);
         assert_eq!(value.start, source[..value.byte_start].chars().count());
         assert_eq!(value.end, source.chars().count() - 1);

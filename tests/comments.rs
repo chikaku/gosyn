@@ -207,6 +207,26 @@ fn comments_crossing_parser_backtracking_do_not_leak() {
 }
 
 #[test]
+#[ignore = "known regression: type parameter comments leak into the first struct field"]
+fn type_parameter_comments_do_not_attach_to_struct_fields() {
+    for comment in ["// 注\r\n", "\n// lead\n"] {
+        let source =
+            format!("package café\ntype A[{comment}T any] struct {{ A T; B map[int]T }}\n");
+        let file = parse_source(&source).unwrap();
+        let Declaration::Type(types) = &file.decl[0] else {
+            panic!("expected a type declaration");
+        };
+        let Expression::TypeStruct(structure) = &types.specs[0].typ else {
+            panic!("expected a struct type");
+        };
+        assert_eq!(structure.fields.len(), 2);
+        for field in &structure.fields {
+            assert!(field.comments.is_empty(), "{source:?} {field:?}");
+        }
+    }
+}
+
+#[test]
 fn records_type_argument_comments_once() {
     for declaration in [
         "func f(Box[/* argument */ int]) {}",

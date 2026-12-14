@@ -488,6 +488,33 @@ mod tests {
     }
 
     #[test]
+    fn restore_replays_semicolon_and_multiline_comment() {
+        let source = "\n名 /*文\r\n*/ 末";
+        let mut scanner = Scanner::from(source);
+        let next = |s: &mut Scanner| s.next_token().unwrap().unwrap();
+        assert_eq!(
+            next(&mut scanner),
+            (1, Token::Literal(LitKind::Ident, "名".into()))
+        );
+        let saved = scanner.checkpoint();
+        while scanner.next_token().unwrap().is_some() {}
+
+        scanner.restore(saved);
+        assert_eq!((scanner.position(), scanner.byte_position()), (2, 4));
+        assert_eq!(
+            next(&mut scanner),
+            (2, Token::Operator(Operator::SemiColon))
+        );
+        assert_eq!(next(&mut scanner), (3, Token::Comment("/*文\r\n*/".into())));
+        assert_eq!(
+            next(&mut scanner),
+            (11, Token::Literal(LitKind::Ident, "末".into()))
+        );
+        assert_eq!(scanner.byte_position(), source.len());
+        assert_eq!(scanner.lines, [1, 8]);
+    }
+
+    #[test]
     fn line_ended() {
         let ended = |s| Scanner::from(s).line_ended();
 
@@ -815,12 +842,11 @@ mod tests {
         assert!(numeric("0X_1FFFP-16").is_ok());
         assert!(numeric("0x1p1_0").is_ok());
 
-        assert!(numeric("1p-2").is_err());
-        // The p/P exponent requires a hexadecimal mantissa, with or
-        // without a fractional part.
-        assert!(numeric("1.5p3").is_err());
-        assert!(numeric(".5p3").is_err());
-        assert!(numeric(".5p").is_err());
+        // A decimal mantissa followed by p/P must fail even when the
+        // exponent could otherwise be read as a separate identifier.
+        for source in ["1p-2", "1.5p3", ".5p3", ".5p", "1.5P3"] {
+            assert!(Scanner::from(source).tokenize().is_err(), "{source}");
+        }
         assert!(numeric("1_.5").is_err());
         assert!(numeric("1._5").is_err());
         assert!(numeric("0x.p1").is_err());
