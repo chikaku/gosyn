@@ -670,10 +670,10 @@ impl Parser {
             }
 
             Some((_, Token::Operator(Operator::Arrow))) => {
-                let pos = self.expect(Operator::Arrow)?;
-                let pos1 = self.expect(Keyword::Chan)?;
+                let arrow_pos = self.expect(Operator::Arrow)?;
+                let chan_pos = self.expect(Keyword::Chan)?;
                 let typ = Box::new(self.type_()?);
-                let pos = (pos, pos1);
+                let pos = (chan_pos, arrow_pos);
                 let dir = Some(ChanMode::Recv);
                 let chan = ast::ChannelType { pos, dir, typ };
                 Ok(Some(ast::Expression::TypeChannel(chan)))
@@ -712,13 +712,13 @@ impl Parser {
             }
 
             Some((_, Token::Keyword(Keyword::Map))) => {
-                self.next()?;
+                let keyword_pos = self.expect(Keyword::Map)?;
                 let pos0 = self.expect(Operator::BarackLeft)?;
                 let key = Box::new(self.type_()?);
                 let pos1 = self.expect(Operator::BarackRight)?;
                 let val = Box::new(self.type_()?);
                 let pos = (pos0, pos1);
-                let map = ast::MapType { pos, key, val };
+                let map = ast::MapType { keyword_pos, pos, key, val };
                 Ok(Some(ast::Expression::TypeMap(map)))
             }
 
@@ -798,7 +798,7 @@ impl Parser {
     }
 
     fn struct_type(&mut self) -> Result<ast::StructType> {
-        self.expect(Keyword::Struct)?;
+        let keyword_pos = self.expect(Keyword::Struct)?;
         let pos0 = self.expect(Operator::BraceLeft)?;
 
         let mut fields = vec![];
@@ -813,7 +813,11 @@ impl Parser {
         }
 
         let pos1 = self.expect(Operator::BraceRight)?;
-        Ok(ast::StructType { pos: (pos0, pos1), fields })
+        Ok(ast::StructType {
+            keyword_pos,
+            pos: (pos0, pos1),
+            fields,
+        })
     }
 
     fn field_decl(&mut self) -> Result<ast::Field> {
@@ -914,6 +918,7 @@ impl Parser {
         let result = self.parse_result()?;
         let result = self.check_field_list(result, false)?;
         let func = ast::FuncType {
+            pos: params.pos(),
             params,
             result,
             ..Default::default()
@@ -2382,6 +2387,100 @@ mod test {
     }
 
     #[test]
+    fn expression_pos_starts_at_the_first_token() -> Result<()> {
+        let prefix = "/* 文🙂 */\r\n  ";
+        for expr in [
+            "pkg.F[T](x)",
+            "f[T]",
+            "f[T, U]",
+            "s[i]",
+            "s[:]",
+            "s[1:2:3]",
+            "-x",
+            "*p",
+            "&(x)",
+            "!ok",
+            "<-ch",
+            "-f(x) + y",
+            "(x + y) * z",
+            "f().(T)",
+            "包.F[甲, 乙] /* 文 */ (x)[1:3].字段 + 1",
+            "map /* key */ [K]V{}",
+            "struct /* fields */ { A int }{}",
+            "func() {}()",
+            "chan<- int",
+            "chan int",
+        ] {
+            let parsed = parse_expression_complete(&format!("{prefix}{expr}"))?;
+            assert_eq!(parsed.pos(), prefix.chars().count(), "{expr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expression_pos_preserves_delimiters_and_nested_starts() -> Result<()> {
+        let src = "  map /* key */ [K]struct /* fields */ { A int }";
+        let expr = parse_expression_complete(src)?;
+        assert_eq!(expr.pos(), src.find("map").unwrap());
+        let Expression::TypeMap(map) = expr else {
+            panic!("expected a map type");
+        };
+        assert_eq!(map.pos, (src.find('[').unwrap(), src.find(']').unwrap()));
+        assert_eq!(map.val.pos(), src.find("struct").unwrap());
+        let Expression::TypeStruct(value) = *map.val else {
+            panic!("expected a struct type");
+        };
+        assert_eq!(value.pos, (src.find('{').unwrap(), src.find('}').unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn expression_pos_of_type_argument_list() -> Result<()> {
+        let src = "  pkg.Pair[ /* first */ map[K]V, U]";
+        let mut parser = new_started_parser(src);
+        let typ = parser.type_()?;
+        finish(&mut parser)?;
+        let Expression::Index(index) = &typ else {
+            panic!("expected an instantiated type");
+        };
+        assert_eq!(index.index.pos(), src.find("map").unwrap());
+        assert_eq!(typ.pos(), src.find("pkg").unwrap());
+        assert_eq!(index.pos, (src.find('[').unwrap(), src.rfind(']').unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn expression_pos_of_receive_channels_in_types_and_expressions() -> Result<()> {
+        let src = "  <-chan <-chan int";
+        let mut parser = new_started_parser(src);
+        let typ = parser.type_()?;
+        finish(&mut parser)?;
+        for expr in [typ, parse_expression_complete(src)?] {
+            let mut current = &expr;
+            for (arrow, chan) in [(2, 4), (9, 11)] {
+                assert_eq!(current.pos(), arrow);
+                let Expression::TypeChannel(channel) = current else {
+                    panic!("expected a channel type");
+                };
+                assert_eq!(channel.pos, (chan, arrow));
+                current = &channel.typ;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_short_declaration_points_to_the_start_of_the_expression() {
+        let source = "package p\nfunc f() {\n    包.F[T](x)[i] := y\n}";
+        let err = crate::parse_source(source).unwrap_err();
+        let crate::Error::Else { location, reason, .. } = err.downcast_ref().unwrap() else {
+            panic!("unexpected error: {err}");
+        };
+        assert_eq!(reason, "expect identifier on left side of :=");
+        assert_eq!(*location, (3, 4));
+    }
+
+    #[test]
     fn parse_package() -> Result<()> {
         let pkg = |s| {
             let mut parser = new_started_parser(s);
@@ -3149,7 +3248,8 @@ mod test {
 
     #[test]
     fn parse_interface_with_type_union_and_method() -> Result<()> {
-        let mut parser = new_started_parser("interface { ~T | ~U; Method() }");
+        let source = "interface { ~T | ~U; Method() }";
+        let mut parser = new_started_parser(source);
         let interface = parser.parse_interface_type()?;
         finish(&mut parser)?;
 
@@ -3158,6 +3258,7 @@ mod test {
         };
 
         assert!(type_element.name.is_empty());
+        assert_eq!(type_element.typ.pos(), source.find('~').unwrap());
         let (left, right) = assert_binary(&type_element.typ, Operator::Or);
         for (term, expected) in [(left, "T"), (right, "U")] {
             match term {
@@ -3177,6 +3278,7 @@ mod test {
         assert_eq!(method.name.len(), 1);
         assert_eq!(method.name[0].name, "Method");
         assert!(matches!(method.typ, Expression::TypeFunction(_)));
+        assert_eq!(method.typ.pos(), source.find('(').unwrap());
 
         Ok(())
     }
