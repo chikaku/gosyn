@@ -66,6 +66,9 @@ pub struct Field {
     pub name: Vec<Ident>,
     pub typ: Expression,
     pub tag: Option<StringLit>,
+    /// Leading, internal and trailing comments on a struct field or interface
+    /// member, in source order. Comments inside nested braces, including
+    /// composite literal values, stay in `File.comments` and are excluded here.
     pub comments: Vec<Rc<Comment>>,
 }
 
@@ -561,10 +564,13 @@ pub struct Import {
 pub struct File {
     pub path: PathBuf,
     pub line_info: Vec<usize>,
+    /// The comment group immediately preceding the package clause.
     pub docs: Vec<Rc<Comment>>,
     pub pkg_name: Ident,
     pub imports: Vec<Import>,
     pub decl: Vec<Declaration>,
+    /// Every source comment exactly once, in source order, including comments
+    /// shared with declaration docs and fields.
     pub comments: Vec<Rc<Comment>>,
 }
 
