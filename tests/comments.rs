@@ -1,5 +1,6 @@
 use gosyn::ast::{Comment, Declaration, Expression};
-use gosyn::parse_source;
+use gosyn::token::Token;
+use gosyn::{parse_source, parse_source_with_tokens, tokenize_source};
 
 use std::rc::Rc;
 
@@ -8,6 +9,244 @@ fn comment_texts(comments: &[Rc<Comment>]) -> Vec<&str> {
         .iter()
         .map(|comment| comment.text.as_str())
         .collect()
+}
+
+#[test]
+fn file_comments_match_source_order_and_positions() {
+    for body in [
+        "type A [N /* a */ /* b */ + 1]int",
+        "type G[/* a */ T /* b */ any] struct { X T // x\n}",
+        "type I interface { T /* a */ | U; M() // m\n}",
+        "type S struct { A int /* a */ /* b */\n B int; // b\n C int }",
+        "type S struct { A /* inner */ struct { X int // x\n } // a\n}",
+        "type S struct { A [len([1]int{ /* 内部 */ } /* outside */)]byte }",
+        "var x = 1 // same\r\n// same\r\nvar y = 2 /* multi\r\nline */",
+    ] {
+        let src = format!("// 文🙂\r\npackage café\r\n{body}\n// eof");
+        let expected: Vec<_> = tokenize_source(&src)
+            .unwrap()
+            .into_iter()
+            .filter_map(|t| match t.token {
+                Token::Comment(text) => Some((t.start, text)),
+                _ => None,
+            })
+            .collect();
+        for file in [
+            parse_source(&src).unwrap(),
+            parse_source_with_tokens(&src).unwrap().0,
+        ] {
+            let actual: Vec<_> = file
+                .comments
+                .iter()
+                .map(|c| (c.pos, c.text.clone()))
+                .collect();
+            assert_eq!(actual, expected, "{src}");
+        }
+    }
+}
+
+#[test]
+fn only_adjacent_leading_comments_become_docs() {
+    let file = parse_source(
+        r#"package p
+var a = 1 // a
+var b = 2 // b
+// C
+var c = 3
+func f() { /* body */ }
+func g() {}
+const (
+    A = 1 // A
+    B = 2
+    // C
+    C = 3
+)
+"#,
+    )
+    .unwrap();
+    let [_, Declaration::Variable(b), Declaration::Variable(c), _, Declaration::Function(g), Declaration::Const(group)] =
+        file.decl.as_slice()
+    else {
+        panic!("unexpected declarations");
+    };
+    assert!(b.specs[0].docs.is_empty());
+    assert_eq!(comment_texts(&c.specs[0].docs), ["// C"]);
+    assert!(g.docs.is_empty());
+    assert!(group.specs[1].docs.is_empty());
+    assert_eq!(comment_texts(&group.specs[2].docs), ["// C"]);
+}
+
+#[test]
+fn nested_fields_keep_their_own_leading_and_trailing_comments() {
+    let file = parse_source(
+        r#"package p
+type S struct {
+    // outer
+    A struct {
+        // inner
+        X int /* x */ /* more */
+        Y int
+    } // a
+    // B
+    B int; // b
+    C int; /* c */ D int
+}
+"#,
+    )
+    .unwrap();
+    let Declaration::Type(d) = &file.decl[0] else {
+        panic!()
+    };
+    let Expression::TypeStruct(outer) = &d.specs[0].typ else {
+        panic!()
+    };
+    let Expression::TypeStruct(inner) = &outer.fields[0].typ else {
+        panic!()
+    };
+    assert_eq!(
+        comment_texts(&outer.fields[0].comments),
+        ["// outer", "// a"]
+    );
+    assert_eq!(
+        comment_texts(&inner.fields[0].comments),
+        ["// inner", "/* x */", "/* more */"]
+    );
+    assert!(inner.fields[1].comments.is_empty());
+    assert_eq!(comment_texts(&outer.fields[1].comments), ["// B", "// b"]);
+    assert_eq!(comment_texts(&outer.fields[2].comments), ["/* c */"]);
+    assert!(outer.fields[3].comments.is_empty());
+}
+
+#[test]
+fn interface_members_own_their_comments_even_after_backtracking() {
+    let file = parse_source(
+        r#"package p
+type I interface {
+    // embedded
+    Reader // r
+    T /* union */ | U
+    // method
+    M() int /* m */
+    N()
+}
+"#,
+    )
+    .unwrap();
+    let Declaration::Type(d) = &file.decl[0] else {
+        panic!()
+    };
+    let Expression::TypeInterface(i) = &d.specs[0].typ else {
+        panic!()
+    };
+    let members = &i.methods.list;
+    assert_eq!(comment_texts(&members[0].comments), ["// embedded", "// r"]);
+    assert_eq!(comment_texts(&members[1].comments), ["/* union */"]);
+    assert_eq!(
+        comment_texts(&members[2].comments),
+        ["// method", "/* m */"]
+    );
+    assert!(members[3].comments.is_empty());
+    assert_eq!(file.comments.len(), 5);
+    for (member, file) in members.iter().flat_map(|m| &m.comments).zip(&file.comments) {
+        assert!(Rc::ptr_eq(member, file));
+    }
+}
+
+#[test]
+fn comments_inside_nested_bodies_stay_in_their_scope() {
+    let file = parse_source(
+        r#"package p
+type S struct {
+    // handler
+    Handler interface {
+        // call
+        Call()
+    } /* handler end */
+    Data [unsafe.Sizeof(func() { /* body */ })]byte // data
+    // detached
+
+    Last int /* end */ }
+"#,
+    )
+    .unwrap();
+    let Declaration::Type(d) = &file.decl[0] else {
+        panic!()
+    };
+    let Expression::TypeStruct(s) = &d.specs[0].typ else {
+        panic!()
+    };
+    let Expression::TypeInterface(i) = &s.fields[0].typ else {
+        panic!()
+    };
+    assert_eq!(
+        comment_texts(&s.fields[0].comments),
+        ["// handler", "/* handler end */"]
+    );
+    assert_eq!(comment_texts(&i.methods.list[0].comments), ["// call"]);
+    assert_eq!(comment_texts(&s.fields[1].comments), ["// data"]);
+    assert_eq!(comment_texts(&s.fields[2].comments), ["/* end */"]);
+    assert_eq!(file.comments.len(), 7);
+}
+
+#[test]
+fn composite_literal_comments_stay_off_struct_fields() {
+    let file = parse_source(
+        r#"package p
+type S struct {
+    A [len([1]int{ /* inner */ })]byte
+    // B
+    B [len([1][1]int /* before */ {{ /* nested */ 1 } /* outer */} /* after */)]byte // end
+    C int
+}
+"#,
+    )
+    .unwrap();
+    let Declaration::Type(d) = &file.decl[0] else {
+        panic!()
+    };
+    let Expression::TypeStruct(s) = &d.specs[0].typ else {
+        panic!()
+    };
+    assert!(s.fields[0].comments.is_empty());
+    assert_eq!(
+        comment_texts(&s.fields[1].comments),
+        ["// B", "/* before */", "/* after */", "// end"]
+    );
+    assert!(s.fields[2].comments.is_empty());
+    assert_eq!(
+        comment_texts(&file.comments),
+        [
+            "/* inner */",
+            "// B",
+            "/* before */",
+            "/* nested */",
+            "/* outer */",
+            "/* after */",
+            "// end"
+        ]
+    );
+}
+
+#[test]
+fn composite_literal_comments_stay_off_interface_methods() {
+    let file = parse_source(
+        r#"package p
+type I interface {
+    M(x [len([1]int{0: /* value */ 1})]byte) // method
+    N()
+}
+"#,
+    )
+    .unwrap();
+    let Declaration::Type(d) = &file.decl[0] else {
+        panic!()
+    };
+    let Expression::TypeInterface(i) = &d.specs[0].typ else {
+        panic!()
+    };
+    assert_eq!(comment_texts(&i.methods.list[0].comments), ["// method"]);
+    assert!(i.methods.list[1].comments.is_empty());
+    assert_eq!(comment_texts(&file.comments), ["/* value */", "// method"]);
 }
 
 #[test]
@@ -206,9 +445,11 @@ fn comments_crossing_parser_backtracking_do_not_leak() {
         assert!(types.specs[0].docs.is_empty());
         assert!(after.docs.is_empty());
 
-        let comments = comment_texts(&file.comments);
-        assert!(!comments.is_empty());
-        assert!(comments.iter().all(|comment| *comment == expected_comment));
+        assert_eq!(
+            comment_texts(&file.comments),
+            [expected_comment],
+            "{source}"
+        );
     }
 }
 

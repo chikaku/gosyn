@@ -52,6 +52,9 @@ pub struct SliceType {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MapType {
+    /// Position of the `map` keyword.
+    pub keyword_pos: usize,
+    /// Positions of `[` and `]` around the key type.
     pub pos: (usize, usize),
     pub key: Box<Expression>,
     pub val: Box<Expression>,
@@ -63,6 +66,9 @@ pub struct Field {
     pub name: Vec<Ident>,
     pub typ: Expression,
     pub tag: Option<StringLit>,
+    /// Leading, internal and trailing comments on a struct field or interface
+    /// member, in source order. Comments inside nested braces, including
+    /// composite literal values, stay in `File.comments` and are excluded here.
     pub comments: Vec<Rc<Comment>>,
 }
 
@@ -76,6 +82,9 @@ pub struct FieldList {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct StructType {
+    /// Position of the `struct` keyword.
+    pub keyword_pos: usize,
+    /// Positions of `{` and `}` around the fields.
     pub pos: (usize, usize),
     pub fields: Vec<Field>,
 }
@@ -83,6 +92,7 @@ pub struct StructType {
 #[derive(Default, Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct FuncType {
+    /// Position of `func`, or the opening `(` of an interface method signature.
     pub pos: usize,
     pub typ_params: FieldList,
     pub params: FieldList,
@@ -99,7 +109,8 @@ pub enum ChanMode {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ChannelType {
-    pub pos: (usize, usize), // chan, <-
+    /// Position of `chan` followed by the position of `<-` when directed.
+    pub pos: (usize, usize),
     pub dir: Option<ChanMode>,
     pub typ: Box<Expression>,
 }
@@ -553,10 +564,13 @@ pub struct Import {
 pub struct File {
     pub path: PathBuf,
     pub line_info: Vec<usize>,
+    /// The comment group immediately preceding the package clause.
     pub docs: Vec<Rc<Comment>>,
     pub pkg_name: Ident,
     pub imports: Vec<Import>,
     pub decl: Vec<Declaration>,
+    /// Every source comment exactly once, in source order, including comments
+    /// shared with declaration docs and fields.
     pub comments: Vec<Rc<Comment>>,
 }
 
@@ -623,11 +637,17 @@ impl FieldList {
 }
 
 impl Expression {
+    /// Returns the zero-based Unicode scalar offset of the first token of the
+    /// entire expression or type. For example, `pkg.F[T](x)` starts at `pkg`.
+    ///
+    /// A list starts at its first element. A manually constructed empty list
+    /// has no source token and returns zero.
     pub fn pos(&self) -> usize {
         match self {
-            Expression::Call(x) => x.pos.0,
-            Expression::Index(x) => x.pos.0,
-            Expression::Slice(x) => x.pos.0,
+            Expression::Call(x) => x.func.pos(),
+            Expression::Index(x) => x.left.pos(),
+            Expression::IndexList(x) => x.left.pos(),
+            Expression::Slice(x) => x.left.pos(),
             Expression::Ident(x) => x.pos,
             Expression::FuncLit(x) => x.typ.pos,
             Expression::Ellipsis(x) => x.pos,
@@ -638,14 +658,15 @@ impl Expression {
             Expression::Paren(x) => x.pos.0,
             Expression::TypeAssert(x) => x.left.pos(),
             Expression::CompositeLit(x) => x.typ.pos(),
-            Expression::IndexList(x) => x.left.pos(),
-            Expression::List(_) => unimplemented!("list may empty"),
+            Expression::List(items) => items.first().map_or(0, Self::pos),
+            Expression::Operation(x) if x.y.is_none() => x.pos,
             Expression::Operation(x) => x.x.pos(),
-            Expression::TypeMap(x) => x.pos.0,
+            Expression::TypeMap(x) => x.keyword_pos,
             Expression::TypeArray(x) => x.pos.0,
             Expression::TypeSlice(x) => x.pos.0,
             Expression::TypeFunction(f) => f.pos,
-            Expression::TypeStruct(x) => x.pos.0,
+            Expression::TypeStruct(x) => x.keyword_pos,
+            Expression::TypeChannel(x) if x.dir == Some(ChanMode::Recv) => x.pos.1,
             Expression::TypeChannel(x) => x.pos.0,
             Expression::TypePointer(x) => x.pos,
             Expression::TypeInterface(x) => x.pos,
@@ -736,7 +757,13 @@ impl Debug for Statement {
 
 #[cfg(test)]
 mod tests {
+    use super::Expression;
     use crate::parse_source;
+
+    #[test]
+    fn empty_expression_list_has_no_source_position() {
+        assert_eq!(Expression::List(vec![]).pos(), 0);
+    }
 
     #[test]
     fn show_debug() {
